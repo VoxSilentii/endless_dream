@@ -4,7 +4,7 @@ use crate::audio::{AudioCommand, AudioController, AudioState};
 use crate::library::{
     self as library, SUPPORTED_AUDIO_EXT, Track, format_duration, scan_directory,
 };
-use crate::state::{self, SavedState};
+use crate::state;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use tray_icon::menu::MenuId;
@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod persistence;
 mod playback;
 
 // ---------- Космическая палитра ----------
@@ -215,7 +216,10 @@ impl MusicPlayerApp {
             current_track: None,
 
             status: String::new(),
-            volume: saved_state.as_ref().map(|s| s.volume).unwrap_or(0.7),
+            volume: saved_state
+                .as_ref()
+                .map(|s| s.volume)
+                .unwrap_or(state::DEFAULT_VOLUME),
             tray,
             ui_scale: saved_state.as_ref().map(|s| s.ui_scale).unwrap_or(1.0),
             last_opened_dir: saved_state
@@ -272,7 +276,10 @@ impl MusicPlayerApp {
         // аудио-поток стартует с дефолтным 0.7, а ползунок показывает
         // сохранённое значение — и громкость меняется только после
         // первого движения ползунка.
-        let initial_volume = saved_state.as_ref().map(|s| s.volume).unwrap_or(0.7);
+        let initial_volume = saved_state
+            .as_ref()
+            .map(|s| s.volume)
+            .unwrap_or(state::DEFAULT_VOLUME);
         app.audio.send(AudioCommand::SetVolume(initial_volume));
 
         app
@@ -570,71 +577,6 @@ impl MusicPlayerApp {
         self.saved_playlist_paths.clear();
     }
 
-    /// Текущее состояние приложения в виде структуры для сохранения.
-    fn saved_state_snapshot(&self) -> SavedState {
-        let mut track_paths: Vec<PathBuf> = self.tracks.iter().map(|t| t.path.clone()).collect();
-        // Недоступные сейчас файлы (отключённый диск, сеть) дописываем в
-        // конец: иначе первое же сохранение вычистит их из плейлиста.
-        track_paths.extend(self.missing_playlist_paths.iter().cloned());
-
-        SavedState {
-            track_paths,
-            tray_enabled: self.tray_enabled,
-            volume: self.volume,
-            ui_scale: self.ui_scale,
-            last_opened_dir: self.last_opened_dir.clone(),
-        }
-    }
-
-    /// Хэш снимка состояния — чтобы не писать на диск без необходимости.
-    fn state_signature(snapshot: &SavedState) -> u64 {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut hasher = DefaultHasher::new();
-        for path in &snapshot.track_paths {
-            path.hash(&mut hasher);
-        }
-        snapshot.tray_enabled.hash(&mut hasher);
-        snapshot.volume.to_bits().hash(&mut hasher);
-        snapshot.ui_scale.to_bits().hash(&mut hasher);
-        // Без этого смена только last_opened_dir не считалась изменением,
-        // и save_state_if_changed() молча ничего не писал.
-        snapshot.last_opened_dir.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    /// Безусловно сохраняет состояние. Не паникует при ошибке I/O — только
-    /// логирует в stderr. Используется в Drop, при сворачивании в трей и
-    /// при выходе через меню трея.
-    fn save_state_now(&mut self) {
-        // Пока восстановление не закончено, `tracks` — только часть
-        // прошлого плейлиста; запись затёрла бы остаток (старый state.json
-        // в этом случае цел, это лучше частичного списка).
-        if self.restore_receiver.is_some() {
-            return;
-        }
-
-        let snapshot = self.saved_state_snapshot();
-        let signature = Self::state_signature(&snapshot);
-
-        if let Err(error) = state::save_state(&snapshot) {
-            eprintln!("Не удалось сохранить состояние плеера: {error}");
-            return;
-        }
-
-        self.last_saved_signature = signature;
-    }
-
-    /// Сохраняет, только если состояние изменилось с прошлого раза.
-    /// Вызывается периодически (раз в ~30 сек) из `fn ui`.
-    fn save_state_if_changed(&mut self) {
-        let snapshot = self.saved_state_snapshot();
-        if Self::state_signature(&snapshot) == self.last_saved_signature {
-            return;
-        }
-        self.save_state_now();
-    }
     // ---------- Отрисовка ----------
 
     /// Левый сайдбар: название приложения и кнопки выбора музыкальных файлов.
