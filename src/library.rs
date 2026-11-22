@@ -1,5 +1,5 @@
 use lofty::Picture;
-use lofty::{read_from_path, Accessor, AudioFile, TaggedFileExt};
+use lofty::{read_from_path, Accessor, AudioFile, ItemKey, TaggedFileExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -31,6 +31,9 @@ pub struct Track {
     pub artist: String,
     pub album: String,
     pub duration: Duration,
+    /// Линейный коэффициент ReplayGain (1.0 — тега нет или он битый).
+    /// Применяется в аудиопотоке как `user_volume * replay_gain`.
+    pub replay_gain: f32,
 }
 
 impl Track {
@@ -188,6 +191,7 @@ pub fn read_track(path: &Path) -> Result<Track, String> {
             artist: "Unknown Artist".to_string(),
             album: "Unknown Album".to_string(),
             duration: Duration::ZERO, // UI покажет "—:—"
+            replay_gain: 1.0,
         });
     }
 
@@ -196,22 +200,25 @@ pub fn read_track(path: &Path) -> Result<Track, String> {
     let duration = tagged_file.properties().duration();
     let tag = tagged_file.primary_tag().or_else(|| tagged_file.first_tag());
 
-let mut title = file_name;
-let mut artist = "Unknown Artist".to_string();
-let mut album = "Unknown Album".to_string();
+    let mut title = file_name;
+    let mut artist = "Unknown Artist".to_string();
+    let mut album = "Unknown Album".to_string();
+    let mut replay_gain = 1.0_f32;
 
-if let Some(tag) = tag {
-    if let Some(value) = tag.title().and_then(|v| sanitize_tag_value(&v)) {
-        title = fix_tag_encoding(&value);
+    if let Some(tag) = tag {
+        if let Some(value) = tag.title().and_then(|v| sanitize_tag_value(&v)) {
+            title = fix_tag_encoding(&value);
+        }
+        if let Some(value) = tag.artist().and_then(|v| sanitize_tag_value(&v)) {
+            artist = fix_tag_encoding(&value);
+        }
+        if let Some(value) = tag.album().and_then(|v| sanitize_tag_value(&v)) {
+            album = fix_tag_encoding(&value);
+        }
+        if let Some(value) = tag.get_string(&ItemKey::ReplayGainTrackGain) {
+            replay_gain = parse_replay_gain(value);
+        }
     }
-    if let Some(value) = tag.artist().and_then(|v| sanitize_tag_value(&v)) {
-        artist = fix_tag_encoding(&value);
-    }
-    if let Some(value) = tag.album().and_then(|v| sanitize_tag_value(&v)) {
-        album = fix_tag_encoding(&value);
-    }
-}
-
 
     Ok(Track {
         path: path.to_path_buf(),
@@ -219,7 +226,32 @@ if let Some(tag) = tag {
         artist,
         album,
         duration,
+        replay_gain,
     })
+}
+
+/// Разбирает `REPLAYGAIN_TRACK_GAIN` в линейный коэффициент усиления.
+///
+/// Поддерживаются формы `-7.23 dB`, `+1.00dB`, `-7,23 dB`. Значение
+/// ограничивается диапазоном -20..+20 dB (линейно 0.1..10.0); мусор,
+/// NaN и бесконечность дают 1.0, то есть трек играет без коррекции.
+fn parse_replay_gain(value: &str) -> f32 {
+    const MAX_GAIN_DB: f32 = 20.0;
+
+    let mut text = value.trim().replace(',', ".");
+    if text.to_ascii_lowercase().ends_with("db") {
+        text.truncate(text.len() - 2);
+    }
+
+    let Ok(db) = text.trim().parse::<f32>() else {
+        return 1.0;
+    };
+    if !db.is_finite() {
+        return 1.0;
+    }
+
+    let db = db.clamp(-MAX_GAIN_DB, MAX_GAIN_DB);
+    10.0_f32.powf(db / 20.0)
 }
 
 pub fn read_cover(path: &Path) -> Option<Vec<u8>> {
@@ -246,7 +278,31 @@ pub fn format_duration(duration: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::fix_tag_encoding;
+    use super::{fix_tag_encoding, parse_replay_gain};
+
+    fn assert_close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "ожидалось {expected}, получено {actual}"
+        );
+    }
+
+    #[test]
+    fn replay_gain_parses_common_formats() {
+        // -7.23 dB ≈ 0.4350; +1.00 dB ≈ 1.1220.
+        assert_close(parse_replay_gain("-7.23 dB"), 0.4350);
+        assert_close(parse_replay_gain("+1.00dB"), 1.1220);
+        assert_close(parse_replay_gain("-7,23 dB"), 0.4350);
+    }
+
+    #[test]
+    fn replay_gain_clamps_and_rejects_garbage() {
+        assert_close(parse_replay_gain("-100 dB"), 0.1);
+        assert_close(parse_replay_gain("+100 dB"), 10.0);
+        assert_close(parse_replay_gain(""), 1.0);
+        assert_close(parse_replay_gain("garbage"), 1.0);
+        assert_close(parse_replay_gain("NaN dB"), 1.0);
+    }
 
     #[test]
     fn latin_accents_are_kept() {

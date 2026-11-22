@@ -289,6 +289,7 @@ impl MusicPlayerApp {
 
         let path = self.tracks[index].path.clone();
         let fallback_duration = self.tracks[index].duration;
+        let replay_gain = self.tracks[index].replay_gain;
 
         self.current_track = Some(index);
         self.selected_track = Some(index);
@@ -300,6 +301,7 @@ impl MusicPlayerApp {
         self.audio.send(AudioCommand::Play {
             path,
             fallback_duration,
+            replay_gain,
         });
     }
 

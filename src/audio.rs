@@ -4,10 +4,46 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
+
+/// Границы линейного ReplayGain, синхронизированные с
+/// `library::parse_replay_gain` (dB ограничен -20..+20 → 0.1..10.0).
+const MIN_TRACK_GAIN: f32 = 0.1;
+const MAX_TRACK_GAIN: f32 = 10.0;
+
+/// Приводит ReplayGain к безопасному линейному коэффициенту.
+///
+/// `library` уже ограничивает dB, но значение приходит из UI-потока:
+/// NaN, бесконечность и выход за диапазон не должны попасть в `Sink`.
+fn sanitize_track_gain(gain: f32) -> f32 {
+    if gain.is_finite() {
+        gain.clamp(MIN_TRACK_GAIN, MAX_TRACK_GAIN)
+    } else {
+        1.0
+    }
+}
+
+/// Блокирует состояние и логирует отравленный mutex.
+///
+/// Раньше `if let Ok(..)` молча игнорировал панику другого потока:
+/// плеер «зависал» без единой строки в логе. Пишем только первое
+/// сообщение, чтобы не заспамить stderr в горячем цикле.
+fn lock_state(state: &Mutex<AudioState>) -> Option<MutexGuard<'_, AudioState>> {
+    match state.lock() {
+        Ok(guard) => Some(guard),
+        Err(_) => {
+            static POISON_LOGGED: AtomicBool = AtomicBool::new(false);
+            if !POISON_LOGGED.swap(true, Ordering::Relaxed) {
+                eprintln!("Аудиосостояние: mutex отравлен, обновления состояния игнорируются");
+            }
+            None
+        }
+    }
+}
 
 /// Команды аудиопотоку.
 #[derive(Debug)]
@@ -17,6 +53,10 @@ pub enum AudioCommand {
         /// Длительность из тегов — используется, если декодер не смог
         /// определить её сам (для многих MP3 `total_duration()` равен None).
         fallback_duration: Duration,
+        /// Линейный коэффициент ReplayGain (1.0 — тега нет). Применяется
+        /// только к этому треку: пользовательская громкость остаётся в
+        /// `AudioState.volume` и не умножается на gain.
+        replay_gain: f32,
     },
     Pause,
     Resume,
@@ -80,7 +120,7 @@ impl AudioController {
 
     pub fn send(&self, command: AudioCommand) {
         if self.command_tx.send(command).is_err() {
-            if let Ok(mut state) = self.state.lock() {
+            if let Some(mut state) = lock_state(&self.state) {
                 state.error = Some("Аудиопоток завершился".to_string());
                 state.error_is_fatal = true;
                 state.is_playing = false;
@@ -91,7 +131,9 @@ impl AudioController {
     }
 
     pub fn get_state(&self) -> AudioState {
-        self.state.lock().map(|state| state.clone()).unwrap_or_default()
+        lock_state(&self.state)
+            .map(|state| state.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -100,7 +142,7 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
     let (_stream, stream_handle) = match OutputStream::try_default() {
         Ok(output) => output,
         Err(err) => {
-            if let Ok(mut state) = shared_state.lock() {
+            if let Some(mut state) = lock_state(&shared_state) {
                 state.error = Some(format!("Не удалось открыть аудиоустройство: {err}"));
                 state.error_is_fatal = true;
                 state.is_playing = false;
@@ -114,6 +156,9 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
     let mut sink: Option<Sink> = None;
     let mut current_duration = Duration::ZERO;
     let mut volume = 0.7_f32;
+    // ReplayGain текущего трека. Храним отдельно от `volume`, иначе
+    // `SetVolume` затирал бы коррекцию при первом движении слайдера.
+    let mut current_track_gain = 1.0_f32;
     // Команды, отложенные коалесингом `Play` (см. `queue_command`).
     let mut pending: VecDeque<AudioCommand> = VecDeque::new();
 
@@ -136,12 +181,13 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                 AudioCommand::Play {
                     path,
                     fallback_duration,
+                    replay_gain,
                 } => {
                     // Сбрасываем состояние прошлого трека сразу при получении
                     // команды, ещё до открытия файла: иначе UI успеет увидеть
                     // старое «играет»/«доиграл» и перескочить через трек,
                     // пока декодер только открывается.
-                    if let Ok(mut state) = shared_state.lock() {
+                    if let Some(mut state) = lock_state(&shared_state) {
                         state.error = None;
                         state.error_is_fatal = false;
                         state.finished = false;
@@ -207,13 +253,18 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
 
                                     match Sink::try_new(&stream_handle) {
                                         Ok(new_sink) => {
-                                            new_sink.set_volume(volume);
+                                            // ReplayGain применяем только при
+                                            // запуске трека и запоминаем, чтобы
+                                            // SetVolume не сбрасывал коррекцию.
+                                            let track_gain = sanitize_track_gain(replay_gain);
+                                            current_track_gain = track_gain;
+                                            new_sink.set_volume(volume * current_track_gain);
                                             new_sink.append(source);
 
                                             current_duration = duration;
                                             sink = Some(new_sink);
 
-                                            if let Ok(mut state) = shared_state.lock() {
+                                            if let Some(mut state) = lock_state(&shared_state) {
                                                 state.is_playing = true;
                                                 state.is_paused = false;
                                                 state.position = Duration::ZERO;
@@ -257,7 +308,7 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
 
                     if let Some(ref current_sink) = sink {
                         current_sink.pause();
-                        if let Ok(mut state) = shared_state.lock() {
+                        if let Some(mut state) = lock_state(&shared_state) {
                             state.is_paused = true;
                             state.is_playing = false;
                         }
@@ -267,7 +318,7 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                 AudioCommand::Resume => {
                     if let Some(ref current_sink) = sink {
                         current_sink.play();
-                        if let Ok(mut state) = shared_state.lock() {
+                        if let Some(mut state) = lock_state(&shared_state) {
                             state.is_paused = false;
                             state.is_playing = true;
                         }
@@ -283,7 +334,8 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                         old_sink.stop();
                     }
                     current_duration = Duration::ZERO;
-                    if let Ok(mut state) = shared_state.lock() {
+                    current_track_gain = 1.0;
+                    if let Some(mut state) = lock_state(&shared_state) {
                         state.is_playing = false;
                         state.is_paused = false;
                         state.position = Duration::ZERO;
@@ -297,9 +349,9 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                 AudioCommand::SetVolume(value) => {
                     volume = value.clamp(0.0, 1.0);
                     if let Some(ref current_sink) = sink {
-                        current_sink.set_volume(volume);
+                        current_sink.set_volume(volume * current_track_gain);
                     }
-                    if let Ok(mut state) = shared_state.lock() {
+                    if let Some(mut state) = lock_state(&shared_state) {
                         state.volume = volume;
                     }
                 }
@@ -312,7 +364,7 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                         // правки rodio (Sink не Clone, таймаута нет).
                         match current_sink.try_seek(position) {
                             Ok(()) => {
-                                if let Ok(mut state) = shared_state.lock() {
+                                if let Some(mut state) = lock_state(&shared_state) {
                                     // Успешная перемотка отменяет «доиграл»:
                                     // иначе UI может переключить трек, пока
                                     // аудиопоток ещё не обновил позицию.
@@ -337,7 +389,7 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
             let position = current_sink.get_pos();
             let empty = current_sink.empty();
 
-            if let Ok(mut state) = shared_state.lock() {
+            if let Some(mut state) = lock_state(&shared_state) {
                 state.position = position;
                 state.duration = current_duration;
                 state.is_playing = !current_sink.is_paused() && !empty;
@@ -393,7 +445,7 @@ fn queue_command(
 }
 
 fn set_error(shared_state: &Arc<Mutex<AudioState>>, message: String) {
-    if let Ok(mut state) = shared_state.lock() {
+    if let Some(mut state) = lock_state(shared_state) {
         state.error = Some(message);
         state.error_is_fatal = true;
         // Ошибка воспроизведения: звука нет, UI не должен показывать «играет».
@@ -407,7 +459,7 @@ fn set_error(shared_state: &Arc<Mutex<AudioState>>, message: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioCommand, queue_command};
+    use super::{AudioCommand, MAX_TRACK_GAIN, MIN_TRACK_GAIN, queue_command, sanitize_track_gain};
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::mpsc;
@@ -417,6 +469,7 @@ mod tests {
         AudioCommand::Play {
             path: PathBuf::from(path),
             fallback_duration: Duration::from_secs(1),
+            replay_gain: 1.0,
         }
     }
 
@@ -454,5 +507,14 @@ mod tests {
             other => panic!("ожидался Play, получено {other:?}"),
         }
         assert!(matches!(&pending[2], AudioCommand::Stop));
+    }
+
+    #[test]
+    fn replay_gain_is_sanitized_before_sink() {
+        assert_eq!(sanitize_track_gain(f32::NAN), 1.0);
+        assert_eq!(sanitize_track_gain(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_track_gain(0.0), MIN_TRACK_GAIN);
+        assert_eq!(sanitize_track_gain(100.0), MAX_TRACK_GAIN);
+        assert_eq!(sanitize_track_gain(0.5), 0.5);
     }
 }
