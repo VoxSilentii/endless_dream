@@ -6,7 +6,6 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -60,27 +59,12 @@ impl TrackGain {
     }
 }
 
-/// Блокирует состояние и логирует отравленный mutex.
+/// Блокирует аудиосостояние через общий `lock_or_log!`.
 ///
-/// Раньше `if let Ok(..)` молча игнорировал панику другого потока:
-/// плеер «зависал» без единой строки в логе. Пишем только первое
-/// сообщение, чтобы не заспамить stderr в горячем цикле.
-///
-/// Хелпер намеренно привязан к `AudioState`: у трея и `wake_ctx` другая
-/// семантика (там нет `AudioState::default()`), поэтому при добавлении
-/// логирования в main.rs/ui.rs его стоит обобщить в `util.rs`, а не
-/// копировать этот код.
+/// Отдельная обёртка оставлена только ради типа: вызывающие не должны
+/// заботиться об имени в логе, а `AudioState` всегда пишется одинаково.
 fn lock_state(state: &Mutex<AudioState>) -> Option<MutexGuard<'_, AudioState>> {
-    match state.lock() {
-        Ok(guard) => Some(guard),
-        Err(_) => {
-            static POISON_LOGGED: AtomicBool = AtomicBool::new(false);
-            if !POISON_LOGGED.swap(true, Ordering::Relaxed) {
-                eprintln!("Аудиосостояние: mutex отравлен, обновления состояния игнорируются");
-            }
-            None
-        }
-    }
+    lock_or_log!(state, "Аудиосостояние")
 }
 
 /// Команды аудиопотоку.

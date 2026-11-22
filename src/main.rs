@@ -1,5 +1,8 @@
 #![windows_subsystem = "windows"]
 
+#[macro_use]
+mod util;
+
 mod audio;
 mod library;
 mod state;
@@ -30,7 +33,7 @@ const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/icon.png");
 
 /// Возвращает сохранённый egui::Context.
 fn get_wake_ctx(wake_ctx: &Arc<Mutex<Option<egui::Context>>>) -> Option<egui::Context> {
-    wake_ctx.lock().ok()?.as_ref().cloned()
+    lock_or_log!(wake_ctx, "wake_ctx").and_then(|guard| guard.as_ref().cloned())
 }
 
 /// Загружает PNG и преобразует его в RGBA-иконку tray-icon.
@@ -375,7 +378,7 @@ fn spawn_show_signal_listener(
             if unsafe { WaitForSingleObject(handle as _, INFINITE) } != 0 {
                 break;
             }
-            if let Ok(mut req) = tray_requests.lock() {
+            if let Some(mut req) = lock_or_log!(tray_requests, "запросы трея") {
                 req.0 = true;
             }
             if let Some(ctx) = get_wake_ctx(&wake_ctx) {
@@ -428,7 +431,7 @@ fn main() -> eframe::Result<()> {
     // На Linux ID меню уже доступны после создания трея.
     #[cfg(target_os = "linux")]
     if let (Some(show_id), Some(quit_id)) = (tray_setup.1.as_ref(), tray_setup.2.as_ref()) {
-        if let Ok(mut ids) = menu_item_ids.lock() {
+        if let Some(mut ids) = lock_or_log!(menu_item_ids, "ID меню трея") {
             *ids = Some((show_id.clone(), quit_id.clone()));
         }
     }
@@ -439,7 +442,7 @@ fn main() -> eframe::Result<()> {
 
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         eprintln!("MenuEvent: {:?}", event);
-        let action = menu_ids_for_handler.lock().ok().and_then(|ids| {
+        let action = lock_or_log!(menu_ids_for_handler, "ID меню трея").and_then(|ids| {
             let (show_id, quit_id) = ids.as_ref()?;
             if &event.id == show_id {
                 Some(false)
@@ -451,7 +454,7 @@ fn main() -> eframe::Result<()> {
         });
 
         if let Some(should_quit) = action {
-            if let Ok(mut req) = menu_requests.lock() {
+            if let Some(mut req) = lock_or_log!(menu_requests, "запросы трея") {
                 if should_quit {
                     req.1 = true;
                 } else {
@@ -475,7 +478,7 @@ fn main() -> eframe::Result<()> {
             ..
         } = event
         {
-            if let Ok(mut req) = tray_wake_requests.lock() {
+            if let Some(mut req) = lock_or_log!(tray_wake_requests, "запросы трея") {
                 req.0 = true;
             }
             if let Some(ctx) = get_wake_ctx(&tray_wake_ctx) {
@@ -587,7 +590,7 @@ fn main() -> eframe::Result<()> {
             // На Windows/macOS трей создаётся здесь, поэтому ID сохраняются здесь же.
             #[cfg(not(target_os = "linux"))]
             if let (Some(show_id), Some(quit_id)) = (show_item_id.as_ref(), quit_item_id.as_ref()) {
-                if let Ok(mut ids) = menu_item_ids.lock() {
+                if let Some(mut ids) = lock_or_log!(menu_item_ids, "ID меню трея") {
                     *ids = Some((show_id.clone(), quit_id.clone()));
                 }
             }

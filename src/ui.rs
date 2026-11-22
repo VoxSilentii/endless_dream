@@ -673,7 +673,7 @@ impl MusicPlayerApp {
 
         let (tray, show_item_id, quit_item_id) = crate::create_tray();
         if let (Some(show_id), Some(quit_id)) = (show_item_id, quit_item_id)
-            && let Ok(mut ids) = self.menu_item_ids.lock()
+            && let Some(mut ids) = lock_or_log!(self.menu_item_ids, "ID меню трея")
         {
             *ids = Some((show_id, quit_id));
         }
@@ -1705,13 +1705,11 @@ impl eframe::App for MusicPlayerApp {
             self.base_style_captured = true;
         }
 
-        if let Ok(mut wake_ctx) = self.wake_ctx.lock() {
+        if let Some(mut wake_ctx) = lock_or_log!(self.wake_ctx, "wake_ctx") {
             *wake_ctx = Some(ctx.clone());
         }
 
-        let (want_show, want_quit) = self
-            .tray_requests
-            .lock()
+        let (want_show, want_quit) = lock_or_log!(self.tray_requests, "запросы трея")
             .map(|mut r| {
                 let v = *r;
                 *r = (false, false);
