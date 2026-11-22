@@ -60,6 +60,57 @@ impl PlayMode {
     }
 }
 
+/// Сколько треков подряд могут завершиться фатальной ошибкой, прежде чем
+/// плеер остановится и будет ждать действия пользователя.
+const MAX_CONSECUTIVE_ERRORS: u32 = 5;
+
+/// Куда переключиться после естественного окончания трека.
+///
+/// `None` — переключаться некуда (последний трек в `Normal`).
+/// Чистая функция: не трогает ни `self`, ни аудио, поэтому её поведение
+/// можно проверить без egui.
+fn next_track_after_finish(current: usize, tracks_len: usize, mode: PlayMode) -> Option<usize> {
+    if tracks_len == 0 || current >= tracks_len {
+        return None;
+    }
+
+    match mode {
+        PlayMode::RepeatOne => Some(current),
+        PlayMode::RepeatAll => Some((current + 1) % tracks_len),
+        PlayMode::Normal => (current + 1 < tracks_len).then_some(current + 1),
+    }
+}
+
+/// Что делать при фатальной ошибке текущего трека.
+#[derive(Debug, PartialEq, Eq)]
+enum ErrorDecision {
+    /// Лимит ошибок уже превышен — ждём действия пользователя.
+    Wait,
+    /// Запустить следующий трек; вызывающий увеличивает `error_streak`.
+    Advance(usize),
+    /// Остановиться и снять залипший fatal-флаг.
+    Stop { too_many: bool },
+}
+
+fn decide_on_error(
+    current: Option<usize>,
+    tracks_len: usize,
+    mode: PlayMode,
+    error_streak: u32,
+) -> ErrorDecision {
+    if error_streak > MAX_CONSECUTIVE_ERRORS {
+        return ErrorDecision::Wait;
+    }
+    if error_streak == MAX_CONSECUTIVE_ERRORS {
+        return ErrorDecision::Stop { too_many: true };
+    }
+
+    match current.and_then(|index| next_track_after_finish(index, tracks_len, mode)) {
+        Some(next) => ErrorDecision::Advance(next),
+        None => ErrorDecision::Stop { too_many: false },
+    }
+}
+
 /// Главное приложение.
 pub struct MusicPlayerApp {
     audio: AudioController,
@@ -380,26 +431,15 @@ impl MusicPlayerApp {
             return false;
         };
 
-        match self.play_mode {
-            PlayMode::RepeatOne => {
-                // Перезапускаем тот же трек: шлём Play на тот же путь.
-                self.play_track(index);
+        match next_track_after_finish(index, self.tracks.len(), self.play_mode) {
+            Some(next_index) => {
+                self.play_track(next_index);
                 true
             }
-            PlayMode::RepeatAll => {
-                // next_track() уже зацикливается на первый трек после последнего.
-                self.next_track();
-                true
-            }
-            PlayMode::Normal => {
-                if index + 1 < self.tracks.len() {
-                    self.play_track(index + 1);
-                    true
-                } else {
-                    // Последний трек в Normal-режиме — останавливаемся.
-                    self.status = "Плейлист закончен".to_string();
-                    false
-                }
+            None => {
+                // Последний трек в Normal-режиме — останавливаемся.
+                self.status = "Плейлист закончен".to_string();
+                false
             }
         }
     }
@@ -420,32 +460,36 @@ impl MusicPlayerApp {
         // в RepeatAll будет бесконечно перезапускаться на каждом кадре.
         // Перемотка тоже пишет `error`, но переключать из-за неё трек нельзя.
         if audio_state.error.is_some() && audio_state.error_is_fatal {
-            const MAX_CONSECUTIVE_ERRORS: u32 = 5;
-
-            // Уже остановились после серии ошибок — ждём действия пользователя.
-            if self.error_streak > MAX_CONSECUTIVE_ERRORS {
-                return;
+            match decide_on_error(
+                self.current_track,
+                self.tracks.len(),
+                self.play_mode,
+                self.error_streak,
+            ) {
+                // Уже остановились после серии ошибок — ждём действия пользователя.
+                ErrorDecision::Wait => return,
+                ErrorDecision::Advance(next_index) => {
+                    self.error_streak += 1;
+                    self.play_track(next_index);
+                    return;
+                }
+                ErrorDecision::Stop { too_many } => {
+                    // Переключать некуда или ошибок слишком много: сообщаем один
+                    // раз и снимаем залипший fatal-флаг через Stop, иначе эта
+                    // ветка будет срабатывать на каждом кадре.
+                    self.status = if too_many {
+                        "Слишком много ошибок подряд — воспроизведение остановлено".to_string()
+                    } else {
+                        audio_state
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "Воспроизведение остановлено".to_string())
+                    };
+                    self.error_streak = MAX_CONSECUTIVE_ERRORS + 1;
+                    self.audio.send(AudioCommand::Stop);
+                    return;
+                }
             }
-
-            if self.error_streak == MAX_CONSECUTIVE_ERRORS || !self.advance_after_finish() {
-                // Переключать некуда или ошибок слишком много: сообщаем один
-                // раз и снимаем залипший fatal-флаг через Stop, иначе эта
-                // ветка будет срабатывать на каждом кадре.
-                self.status = if self.error_streak == MAX_CONSECUTIVE_ERRORS {
-                    "Слишком много ошибок подряд — воспроизведение остановлено".to_string()
-                } else {
-                    audio_state
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "Воспроизведение остановлено".to_string())
-                };
-                self.error_streak = MAX_CONSECUTIVE_ERRORS + 1;
-                self.audio.send(AudioCommand::Stop);
-                return;
-            }
-
-            self.error_streak += 1;
-            return;
         }
         self.error_streak = 0;
 
@@ -2974,6 +3018,55 @@ fn draw_gear_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color:
     paint_rect(0.0, 0.0, 3.0, 3.0, bg);
     paint_rect(0.0, 0.0, 1.4, 1.4, color);
     paint_rect(0.0, 0.0, 0.5, 0.5, bg);
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::{
+        ErrorDecision, MAX_CONSECUTIVE_ERRORS, PlayMode, decide_on_error, next_track_after_finish,
+    };
+
+    #[test]
+    fn finish_advances_according_to_mode() {
+        assert_eq!(next_track_after_finish(0, 3, PlayMode::Normal), Some(1));
+        assert_eq!(next_track_after_finish(2, 3, PlayMode::Normal), None);
+        assert_eq!(next_track_after_finish(2, 3, PlayMode::RepeatAll), Some(0));
+        assert_eq!(next_track_after_finish(1, 3, PlayMode::RepeatOne), Some(1));
+    }
+
+    #[test]
+    fn finish_handles_empty_and_stale_index() {
+        assert_eq!(next_track_after_finish(0, 0, PlayMode::RepeatAll), None);
+        assert_eq!(next_track_after_finish(5, 3, PlayMode::RepeatAll), None);
+    }
+
+    #[test]
+    fn error_streak_limits_retries() {
+        assert_eq!(
+            decide_on_error(Some(0), 3, PlayMode::Normal, 0),
+            ErrorDecision::Advance(1)
+        );
+        assert_eq!(
+            decide_on_error(Some(2), 3, PlayMode::Normal, 0),
+            ErrorDecision::Stop { too_many: false }
+        );
+        assert_eq!(
+            decide_on_error(Some(0), 3, PlayMode::RepeatOne, 0),
+            ErrorDecision::Advance(0)
+        );
+        assert_eq!(
+            decide_on_error(Some(2), 3, PlayMode::RepeatAll, 0),
+            ErrorDecision::Advance(0)
+        );
+        assert_eq!(
+            decide_on_error(Some(0), 3, PlayMode::Normal, MAX_CONSECUTIVE_ERRORS),
+            ErrorDecision::Stop { too_many: true }
+        );
+        assert_eq!(
+            decide_on_error(Some(0), 3, PlayMode::Normal, MAX_CONSECUTIVE_ERRORS + 1),
+            ErrorDecision::Wait
+        );
+    }
 }
 
 #[cfg(test)]
