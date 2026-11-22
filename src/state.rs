@@ -111,9 +111,7 @@ fn portable_state_path() -> Option<PathBuf> {
 /// portable-копия, записанная последней, не теряется.
 pub fn load_state() -> Option<SavedState> {
     let primary = state_file_path();
-    let backup = primary
-        .as_ref()
-        .map(|path| path.with_extension("json.bak"));
+    let backup = primary.as_ref().map(|path| path.with_extension("json.bak"));
     let portable = portable_state_path();
 
     let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
@@ -182,8 +180,9 @@ pub fn save_state(state: &SavedState) -> Result<(), String> {
 /// Пишет состояние в конкретный файл (путь вынесен для тестов).
 fn save_state_to(path: &Path, state: &SavedState) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("не удалось создать каталог '{}': {error}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|error| {
+            format!("не удалось создать каталог '{}': {error}", parent.display())
+        })?;
     }
 
     let json = serde_json::to_string_pretty(state)

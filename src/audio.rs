@@ -305,7 +305,6 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                 }
 
                 AudioCommand::Pause => {
-
                     if let Some(ref current_sink) = sink {
                         current_sink.pause();
                         if let Some(mut state) = lock_state(&shared_state) {

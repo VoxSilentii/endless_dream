@@ -2,8 +2,8 @@
 
 mod audio;
 mod library;
-mod ui;
 mod state;
+mod ui;
 
 #[cfg(target_os = "linux")]
 pub(crate) type TrayHandle = std::thread::JoinHandle<()>;
@@ -13,20 +13,18 @@ pub(crate) type TrayHandle = tray_icon::TrayIcon;
 use eframe::egui;
 use std::sync::{Arc, Mutex};
 use tray_icon::{
-    menu::{Menu, MenuEvent, MenuId, MenuItem},
     Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
+    menu::{Menu, MenuEvent, MenuId, MenuItem},
 };
 use ui::MusicPlayerApp;
- 
+
 // Иконки встроены в .exe через include_bytes! — работают с любого ПК,
 // из любой папки, без assets/ рядом с exe.
 const TRAY_ICON_BYTES: &[u8] = include_bytes!("../assets/tray_icon.png");
 const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/icon.png");
 
 /// Возвращает сохранённый egui::Context.
-fn get_wake_ctx(
-    wake_ctx: &Arc<Mutex<Option<egui::Context>>>,
-) -> Option<egui::Context> {
+fn get_wake_ctx(wake_ctx: &Arc<Mutex<Option<egui::Context>>>) -> Option<egui::Context> {
     wake_ctx.lock().ok()?.as_ref().cloned()
 }
 
@@ -78,8 +76,8 @@ fn load_window_icon(bytes: &[u8]) -> Option<egui::IconData> {
 pub(crate) fn apply_window_icon(icon: &egui::IconData) -> bool {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetSystemMetrics, GetWindowThreadProcessId, IsWindowVisible, SendMessageW,
-        ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, WM_GETICON, WM_SETICON,
+        EnumWindows, GetSystemMetrics, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL,
+        IsWindowVisible, SM_CXICON, SM_CXSMICON, SendMessageW, WM_GETICON, WM_SETICON,
     };
 
     struct Search {
@@ -106,18 +104,12 @@ pub(crate) fn apply_window_icon(icon: &egui::IconData) -> bool {
             CreateIconFromResourceEx, LR_DEFAULTCOLOR,
         };
 
-        let scaled = image::imageops::resize(
-            rgba,
-            size as u32,
-            size as u32,
-            image::imageops::Lanczos3,
-        );
+        let scaled =
+            image::imageops::resize(rgba, size as u32, size as u32, image::imageops::Lanczos3);
 
         let mut png: Vec<u8> = Vec::new();
-        let encoded = image::DynamicImage::ImageRgba8(scaled).write_to(
-            &mut std::io::Cursor::new(&mut png),
-            image::ImageFormat::Png,
-        );
+        let encoded = image::DynamicImage::ImageRgba8(scaled)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
         if encoded.is_err() {
             return 0;
         }
@@ -259,8 +251,7 @@ fn build_tray(icon: Icon) -> Result<(tray_icon::TrayIcon, MenuId, MenuId), Strin
 
 #[cfg(target_os = "linux")]
 pub(crate) fn create_tray() -> (Option<TrayHandle>, Option<MenuId>, Option<MenuId>) {
-    let (sender, receiver) =
-        std::sync::mpsc::sync_channel::<Result<(MenuId, MenuId), String>>(1);
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<(MenuId, MenuId), String>>(1);
 
     let tray_thread = match std::thread::Builder::new()
         .name("rust-player-tray-gtk".to_owned())
@@ -278,10 +269,7 @@ pub(crate) fn create_tray() -> (Option<TrayHandle>, Option<MenuId>, Option<MenuI
 
             match tray_result {
                 Ok((tray, show_item_id, quit_item_id)) => {
-                    if sender
-                        .send(Ok((show_item_id, quit_item_id)))
-                        .is_ok()
-                    {
+                    if sender.send(Ok((show_item_id, quit_item_id))).is_ok() {
                         // Иконка остаётся живой, пока работает GTK main loop.
                         gtk::main();
                     }
@@ -292,8 +280,7 @@ pub(crate) fn create_tray() -> (Option<TrayHandle>, Option<MenuId>, Option<MenuI
                     let _ = sender.send(Err(error));
                 }
             }
-        })
-    {
+        }) {
         Ok(handle) => handle,
         Err(error) => {
             eprintln!("Не удалось запустить GTK-поток трея: {error}");
@@ -384,9 +371,7 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
 
 /// Проверяет, что окно принадлежит именно этому исполняемому файлу.
 #[cfg(target_os = "windows")]
-unsafe fn window_belongs_to_current_exe(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-) -> bool {
+unsafe fn window_belongs_to_current_exe(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     use std::path::PathBuf;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
@@ -422,9 +407,8 @@ unsafe fn window_belongs_to_current_exe(
     let Ok(current) = std::env::current_exe() else {
         return true;
     };
-    let normalize = |p: &std::path::Path| {
-        std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-    };
+    let normalize =
+        |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     normalize(&path) == normalize(&current)
 }
 
@@ -432,10 +416,9 @@ unsafe fn window_belongs_to_current_exe(
 #[cfg(target_os = "windows")]
 fn focus_existing_instance() {
     use windows_sys::Win32::Foundation::HWND;
-// (убрал AttachThreadInput, GetCurrentThreadId)
+    // (убрал AttachThreadInput, GetCurrentThreadId)
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, FindWindowExW,
-        SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        BringWindowToTop, FindWindowExW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
     };
 
     let title: Vec<u16> = "Endless Dream\0".encode_utf16().collect();
@@ -489,11 +472,9 @@ fn focus_existing_instance() {
 #[cfg(target_os = "windows")]
 fn signal_existing_instance_to_show() {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
 
-    let name: Vec<u16> = "Local\\EndlessDream.ShowEvent\0"
-        .encode_utf16()
-        .collect();
+    let name: Vec<u16> = "Local\\EndlessDream.ShowEvent\0".encode_utf16().collect();
     let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
 
     if handle.is_null() {
@@ -518,11 +499,9 @@ fn spawn_show_signal_listener(
     tray_requests: Arc<Mutex<(bool, bool)>>,
     wake_ctx: Arc<Mutex<Option<egui::Context>>>,
 ) {
-    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
-    let name: Vec<u16> = "Local\\EndlessDream.ShowEvent\0"
-        .encode_utf16()
-        .collect();
+    let name: Vec<u16> = "Local\\EndlessDream.ShowEvent\0".encode_utf16().collect();
     // Автосброс (bManualReset = 0): каждый сигнал обрабатывается один раз.
     let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
     if handle.is_null() {
@@ -536,16 +515,18 @@ fn spawn_show_signal_listener(
     // и закрывать handle из другого потока не нужно.
     let handle = handle as usize;
 
-    std::thread::spawn(move || loop {
-        // WAIT_OBJECT_0 == 0.
-        if unsafe { WaitForSingleObject(handle as _, INFINITE) } != 0 {
-            break;
-        }
-        if let Ok(mut req) = tray_requests.lock() {
-            req.0 = true;
-        }
-        if let Some(ctx) = get_wake_ctx(&wake_ctx) {
-            ctx.request_repaint();
+    std::thread::spawn(move || {
+        loop {
+            // WAIT_OBJECT_0 == 0.
+            if unsafe { WaitForSingleObject(handle as _, INFINITE) } != 0 {
+                break;
+            }
+            if let Ok(mut req) = tray_requests.lock() {
+                req.0 = true;
+            }
+            if let Some(ctx) = get_wake_ctx(&wake_ctx) {
+                ctx.request_repaint();
+            }
         }
     });
 }
@@ -573,11 +554,9 @@ fn main() -> eframe::Result<()> {
         }
     };
 
-    let wake_ctx: Arc<Mutex<Option<egui::Context>>> =
-        Arc::new(Mutex::new(None));
+    let wake_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
     // (show, quit) — запросы из трея, применяются на UI-потоке в update().
-    let tray_requests: Arc<Mutex<(bool, bool)>> =
-        Arc::new(Mutex::new((false, false)));
+    let tray_requests: Arc<Mutex<(bool, bool)>> = Arc::new(Mutex::new((false, false)));
 
     // Слушаем сигнал от второго запуска exe (см. signal_existing_instance_to_show)
     // и показываем окно тем же путём, что и клик по трею — через tray_requests,
@@ -586,8 +565,7 @@ fn main() -> eframe::Result<()> {
     spawn_show_signal_listener(Arc::clone(&tray_requests), Arc::clone(&wake_ctx));
 
     // ID пунктов меню нужны обработчику, который регистрируется до run_native.
-    let menu_item_ids: Arc<Mutex<Option<(MenuId, MenuId)>>> =
-        Arc::new(Mutex::new(None));
+    let menu_item_ids: Arc<Mutex<Option<(MenuId, MenuId)>>> = Arc::new(Mutex::new(None));
 
     // На Linux GTK должен иметь собственный event loop ещё до запуска eframe.
     #[cfg(target_os = "linux")]
@@ -595,33 +573,28 @@ fn main() -> eframe::Result<()> {
 
     // На Linux ID меню уже доступны после создания трея.
     #[cfg(target_os = "linux")]
-    if let (Some(show_id), Some(quit_id)) =
-        (tray_setup.1.as_ref(), tray_setup.2.as_ref())
-    {
+    if let (Some(show_id), Some(quit_id)) = (tray_setup.1.as_ref(), tray_setup.2.as_ref()) {
         if let Ok(mut ids) = menu_item_ids.lock() {
             *ids = Some((show_id.clone(), quit_id.clone()));
         }
     }
-       // Обработчик пунктов контекстного меню.
+    // Обработчик пунктов контекстного меню.
     let menu_wake_ctx = Arc::clone(&wake_ctx);
     let menu_ids_for_handler = Arc::clone(&menu_item_ids);
     let menu_requests = Arc::clone(&tray_requests);
 
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         eprintln!("MenuEvent: {:?}", event);
-        let action = menu_ids_for_handler
-            .lock()
-            .ok()
-            .and_then(|ids| {
-                let (show_id, quit_id) = ids.as_ref()?;
-                if &event.id == show_id {
-                    Some(false)
-                } else if &event.id == quit_id {
-                    Some(true)
-                } else {
-                    None
-                }
-            });
+        let action = menu_ids_for_handler.lock().ok().and_then(|ids| {
+            let (show_id, quit_id) = ids.as_ref()?;
+            if &event.id == show_id {
+                Some(false)
+            } else if &event.id == quit_id {
+                Some(true)
+            } else {
+                None
+            }
+        });
 
         if let Some(should_quit) = action {
             if let Ok(mut req) = menu_requests.lock() {
@@ -642,7 +615,6 @@ fn main() -> eframe::Result<()> {
     let tray_wake_requests = Arc::clone(&tray_requests);
 
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-
         if let TrayIconEvent::Click {
             button: MouseButton::Left,
             button_state: MouseButtonState::Up,
@@ -692,7 +664,7 @@ fn main() -> eframe::Result<()> {
             style.spacing.window_margin = egui::Margin::same(6);
             style.spacing.button_padding = egui::vec2(6.0, 3.0);
 
-                        style.visuals = egui::Visuals::dark();
+            style.visuals = egui::Visuals::dark();
 
             // Tooltip (подсказки при наведении) — тёмная тема в стиле приложения.
             // window_fill — фон всплывающего окна, window_stroke — его рамка,
@@ -707,26 +679,21 @@ fn main() -> eframe::Result<()> {
                 egui::Color32::from_rgb(225, 235, 250); // PRIMARY_TEXT
             style.visuals.panel_fill = egui::Color32::from_rgb(37, 37, 38);
 
-            style.visuals.widgets.inactive.bg_fill =
-                egui::Color32::from_rgb(45, 45, 45);
-            style.visuals.widgets.hovered.bg_fill =
-                egui::Color32::from_rgb(60, 60, 60);
-            style.visuals.widgets.active.bg_fill =
-                egui::Color32::from_rgb(70, 70, 70);
-            style.visuals.selection.bg_fill =
-                egui::Color32::from_rgb(86, 156, 214);
+            style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(45, 45, 45);
+            style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(60, 60, 60);
+            style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(70, 70, 70);
+            style.visuals.selection.bg_fill = egui::Color32::from_rgb(86, 156, 214);
 
             // Убираем I-beam курсор при наведении на лейблы.
             style.interaction.selectable_labels = false;
-            
+
             cc.egui_ctx.set_global_style(style);
 
             // Загружаем кастомный шрифт ДО первого кадра, иначе первый
             // кадр окна отрисуется дефолтным системным шрифтом.
             {
                 use eframe::egui;
-                const PIXEL_FONT_BYTES: &[u8] =
-                    include_bytes!("../assets/DepartureMono.otf");
+                const PIXEL_FONT_BYTES: &[u8] = include_bytes!("../assets/DepartureMono.otf");
                 const PIXEL_FONT_NAME: &str = "Pixelify Sans";
 
                 let mut fonts = egui::FontDefinitions::default();
@@ -735,22 +702,22 @@ fn main() -> eframe::Result<()> {
                     egui::FontData::from_static(PIXEL_FONT_BYTES).into(),
                 );
 
-// Кастомный шрифт — ПЕРВЫЙ в списке (значит, используется, пока в нём
-// есть нужный глиф), но дефолтные шрифты egui НЕ удаляем: они остаются
-// в конце списка как фолбэк для кириллицы/иероглифов/эмодзи и т.п.,
-// которых может не быть в пиксельном шрифте. Раньше `.clear()` стирал
-// этот фолбэк — отсюда "пропадающие" кириллические названия треков.
-let proportional = fonts
-    .families
-    .entry(egui::FontFamily::Proportional)
-    .or_default();
-proportional.insert(0, PIXEL_FONT_NAME.to_owned());
+                // Кастомный шрифт — ПЕРВЫЙ в списке (значит, используется, пока в нём
+                // есть нужный глиф), но дефолтные шрифты egui НЕ удаляем: они остаются
+                // в конце списка как фолбэк для кириллицы/иероглифов/эмодзи и т.п.,
+                // которых может не быть в пиксельном шрифте. Раньше `.clear()` стирал
+                // этот фолбэк — отсюда "пропадающие" кириллические названия треков.
+                let proportional = fonts
+                    .families
+                    .entry(egui::FontFamily::Proportional)
+                    .or_default();
+                proportional.insert(0, PIXEL_FONT_NAME.to_owned());
 
-let monospace = fonts
-    .families
-    .entry(egui::FontFamily::Monospace)
-    .or_default();
-monospace.insert(0, PIXEL_FONT_NAME.to_owned());
+                let monospace = fonts
+                    .families
+                    .entry(egui::FontFamily::Monospace)
+                    .or_default();
+                monospace.insert(0, PIXEL_FONT_NAME.to_owned());
 
                 cc.egui_ctx.set_fonts(fonts);
             }
@@ -765,17 +732,15 @@ monospace.insert(0, PIXEL_FONT_NAME.to_owned());
 
             // На Windows/macOS трей создаётся здесь, поэтому ID сохраняются здесь же.
             #[cfg(not(target_os = "linux"))]
-            if let (Some(show_id), Some(quit_id)) =
-                (show_item_id.as_ref(), quit_item_id.as_ref())
-            {
+            if let (Some(show_id), Some(quit_id)) = (show_item_id.as_ref(), quit_item_id.as_ref()) {
                 if let Ok(mut ids) = menu_item_ids.lock() {
                     *ids = Some((show_id.clone(), quit_id.clone()));
                 }
             }
 
-          // eframe 0.34: AppCreator возвращает Result<Box<dyn App>
-           Ok(Box::new(MusicPlayerApp::new(
-                 tray,
+            // eframe 0.34: AppCreator возвращает Result<Box<dyn App>
+            Ok(Box::new(MusicPlayerApp::new(
+                tray,
                 Arc::clone(&tray_requests),
                 Arc::clone(&wake_ctx),
                 window_icon,

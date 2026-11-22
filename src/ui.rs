@@ -1,9 +1,9 @@
 // ui.rs
+use crate::TrayHandle;
 use crate::audio::{AudioCommand, AudioController, AudioState};
 use crate::library::{
-    self as library, format_duration, scan_directory, Track, SUPPORTED_AUDIO_EXT,
+    self as library, SUPPORTED_AUDIO_EXT, Track, format_duration, scan_directory,
 };
-use crate::TrayHandle;
 use crate::state::{self, SavedState};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
@@ -12,10 +12,10 @@ use tray_icon::menu::MenuId;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use std::sync::{Arc, Mutex};
- 
+
 // ---------- Космическая палитра ----------
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(0, 150, 255);
 /// Панель управления немного отделена от основного фона.
@@ -103,13 +103,12 @@ pub struct MusicPlayerApp {
 
     /// Ленивая GPU-кэш-таблица миниатюр для видимых строк плейлиста.
     /// В HashMap также храним None, чтобы не перечитывать файл без обложки.
-         /// Кэш обложек с ограничением размера (LRU).
+    /// Кэш обложек с ограничением размера (LRU).
     /// Ключ — путь к файлу, значение — текстура (или None) и время последнего доступа.
-        cover_textures: HashMap<PathBuf, (Option<egui::TextureHandle>, Instant)>,
-        wake_ctx: Arc<Mutex<Option<egui::Context>>>,
+    cover_textures: HashMap<PathBuf, (Option<egui::TextureHandle>, Instant)>,
+    wake_ctx: Arc<Mutex<Option<egui::Context>>>,
     /// Запросы из трея (show, quit), применяются в update() на UI-потоке.
     tray_requests: Arc<Mutex<(bool, bool)>>,
-    
 
     /// Включено ли сворачивание в трей по крестику (настраивается пользователем).
     tray_enabled: bool,
@@ -128,8 +127,8 @@ pub struct MusicPlayerApp {
     base_style: egui::Style,
     /// Захвачен ли базовый стиль из main.rs (один раз).
     base_style_captured: bool,
-    
- /// Точный прямоугольник сайдбара для отрисовки линий.
+
+    /// Точный прямоугольник сайдбара для отрисовки линий.
     /// Берётся из response.rect, который вернул сам Panel::show_inside —
     /// то есть это реальные координаты egui, а не вычисленные вручную.
     sidebar_rect: egui::Rect,
@@ -137,7 +136,7 @@ pub struct MusicPlayerApp {
     control_panel_rect: egui::Rect,
     /// Точный прямоугольник центральной области (для диагностики/закрытия щели).
     central_rect: egui::Rect,
-        /// Канал фонового восстановления треков из прошлой сессии — не блокирует
+    /// Канал фонового восстановления треков из прошлой сессии — не блокирует
     /// первый кадр. См. `MusicPlayerApp::new()` и `update_restore()`.
     restore_receiver: Option<Receiver<Track>>,
     /// Пути из state.json, пока восстановление не закончилось. Нужны, чтобы
@@ -169,10 +168,8 @@ pub struct MusicPlayerApp {
     menu_item_ids: Arc<Mutex<Option<(MenuId, MenuId)>>>,
 }
 
-
-
 impl MusicPlayerApp {
-              pub fn new(
+    pub fn new(
         tray: Option<TrayHandle>,
         tray_requests: Arc<Mutex<(bool, bool)>>,
         wake_ctx: Arc<Mutex<Option<egui::Context>>>,
@@ -243,7 +240,10 @@ impl MusicPlayerApp {
             wake_ctx,
             tray_requests,
 
-            tray_enabled: saved_state.as_ref().map(|s| s.tray_enabled).unwrap_or(false),
+            tray_enabled: saved_state
+                .as_ref()
+                .map(|s| s.tray_enabled)
+                .unwrap_or(false),
             show_settings: false,
             pending_tray_warning: false,
             pending_zoom: 0.0,
@@ -265,14 +265,14 @@ impl MusicPlayerApp {
             icon_applied: false,
             menu_item_ids,
         };
-        
+
         // Синхронизируем аудиопоток с сохранённой громкостью, иначе
         // аудио-поток стартует с дефолтным 0.7, а ползунок показывает
         // сохранённое значение — и громкость меняется только после
         // первого движения ползунка.
         let initial_volume = saved_state.as_ref().map(|s| s.volume).unwrap_or(0.7);
         app.audio.send(AudioCommand::SetVolume(initial_volume));
-        
+
         app
     }
 
@@ -550,67 +550,67 @@ impl MusicPlayerApp {
     }
 
     /// Добавляет выбранные файлы в конец текущего плейлиста, не затирая старые.
-   fn add_files(&mut self, paths: Vec<PathBuf>) {
-    // Пользователь уже выбрал файлы: докатывать старый плейлист в текущую
-    // сессию не нужно, но недосчитанные пути прошлой сессии сохраняем —
-    // иначе они пропадут из state.json навсегда.
-    self.finalize_restore();
-    self.restore_receiver = None;
-    let mut added = 0usize;
-    let mut rejected_unsupported = 0usize;
-    let mut rejected_broken = 0usize;
+    fn add_files(&mut self, paths: Vec<PathBuf>) {
+        // Пользователь уже выбрал файлы: докатывать старый плейлист в текущую
+        // сессию не нужно, но недосчитанные пути прошлой сессии сохраняем —
+        // иначе они пропадут из state.json навсегда.
+        self.finalize_restore();
+        self.restore_receiver = None;
+        let mut added = 0usize;
+        let mut rejected_unsupported = 0usize;
+        let mut rejected_broken = 0usize;
 
-    for path in paths {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if !SUPPORTED_AUDIO_EXT.contains(&ext.as_str()) {
-            rejected_unsupported += 1;
-            continue;
-        }
+        for path in paths {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !SUPPORTED_AUDIO_EXT.contains(&ext.as_str()) {
+                rejected_unsupported += 1;
+                continue;
+            }
 
-        match library::read_track(&path) {
-            Ok(track) => {
-                // Дубликат — либо тот же файл (путь совпадает), либо
-                // другой файл с теми же тегами (название/исполнитель/
-                // альбом/длительность). Такие треки пропускаем.
-                if self.tracks.iter().any(|t| {
-                    t.path == track.path
-                        || (t.title == track.title
-                            && t.artist == track.artist
-                            && t.album == track.album
-                            && t.duration == track.duration)
-                }) {
-                    continue;
+            match library::read_track(&path) {
+                Ok(track) => {
+                    // Дубликат — либо тот же файл (путь совпадает), либо
+                    // другой файл с теми же тегами (название/исполнитель/
+                    // альбом/длительность). Такие треки пропускаем.
+                    if self.tracks.iter().any(|t| {
+                        t.path == track.path
+                            || (t.title == track.title
+                                && t.artist == track.artist
+                                && t.album == track.album
+                                && t.duration == track.duration)
+                    }) {
+                        continue;
+                    }
+
+                    // Файл стал доступен — убираем его из недоступных, чтобы
+                    // не сохранить один путь дважды.
+                    self.missing_playlist_paths
+                        .retain(|missing| missing != &track.path);
+                    self.tracks.push(track);
+                    added += 1;
                 }
-
-                // Файл стал доступен — убираем его из недоступных, чтобы
-                // не сохранить один путь дважды.
-                self.missing_playlist_paths
-                    .retain(|missing| missing != &track.path);
-                self.tracks.push(track);
-                added += 1;
-            }
-            Err(_) => {
-                rejected_broken += 1;
+                Err(_) => {
+                    rejected_broken += 1;
+                }
             }
         }
+
+        self.status = match (added, rejected_unsupported, rejected_broken) {
+            (0, 0, 0) => "Не удалось добавить файлы".to_string(),
+            (a, 0, 0) => format!("Добавлено файлов: {a}"),
+            (a, u, 0) => format!("Добавлено: {a}, отклонено (не аудио): {u}"),
+            (a, 0, b) => format!("Добавлено: {a}, отклонено (битые): {b}"),
+            (a, u, b) => format!("Добавлено: {a}, отклонено (формат): {u}, отклонено (битые): {b}"),
+        };
+
+        // Плейлист изменился — сразу пишем state.json, не дожидаясь 30 секунд
+        // и не полагаясь на закрытие окна.
+        self.save_state_if_changed();
     }
-
-    self.status = match (added, rejected_unsupported, rejected_broken) {
-        (0, 0, 0) => "Не удалось добавить файлы".to_string(),
-        (a, 0, 0) => format!("Добавлено файлов: {a}"),
-        (a, u, 0) => format!("Добавлено: {a}, отклонено (не аудио): {u}"),
-        (a, 0, b) => format!("Добавлено: {a}, отклонено (битые): {b}"),
-        (a, u, b) => format!("Добавлено: {a}, отклонено (формат): {u}, отклонено (битые): {b}"),
-    };
-
-    // Плейлист изменился — сразу пишем state.json, не дожидаясь 30 секунд
-    // и не полагаясь на закрытие окна.
-    self.save_state_if_changed();
-}
 
     /// Запуск сканирования в отдельном потоке.
     fn start_scan(&mut self, directory: PathBuf) {
@@ -744,8 +744,7 @@ impl MusicPlayerApp {
 
     /// Текущее состояние приложения в виде структуры для сохранения.
     fn saved_state_snapshot(&self) -> SavedState {
-        let mut track_paths: Vec<PathBuf> =
-            self.tracks.iter().map(|t| t.path.clone()).collect();
+        let mut track_paths: Vec<PathBuf> = self.tracks.iter().map(|t| t.path.clone()).collect();
         // Недоступные сейчас файлы (отключённый диск, сеть) дописываем в
         // конец: иначе первое же сохранение вычистит их из плейлиста.
         track_paths.extend(self.missing_playlist_paths.iter().cloned());
@@ -818,16 +817,14 @@ impl MusicPlayerApp {
             .resizable(false)
             .show_separator_line(false)
             .frame(
-    egui::Frame::NONE
-        .fill(SIDEBAR_BG)
-        .inner_margin(egui::Margin::symmetric(
-            (14.0 * scale) as i8,
-            (16.0 * scale) as i8,
-        )),
-)
+                egui::Frame::NONE
+                    .fill(SIDEBAR_BG)
+                    .inner_margin(egui::Margin::symmetric(
+                        (14.0 * scale) as i8,
+                        (16.0 * scale) as i8,
+                    )),
+            )
             .show_inside(ui, |ui| {
- 
-
                 ui.label(
                     egui::RichText::new("Endless\nDream")
                         .size(28.0 * scale)
@@ -842,13 +839,25 @@ impl MusicPlayerApp {
 
                 ui.add_space(18.0 * scale);
 
-                if sidebar_button(ui, SidebarIcon::Folder, "Выбрать папку", 210.0 * scale, scale) {
+                if sidebar_button(
+                    ui,
+                    SidebarIcon::Folder,
+                    "Выбрать папку",
+                    210.0 * scale,
+                    scale,
+                ) {
                     self.choose_directory();
                 }
 
                 ui.add_space(2.0 * scale);
 
-                if sidebar_button(ui, SidebarIcon::Plus, "Добавить файлы", 210.0 * scale, scale) {
+                if sidebar_button(
+                    ui,
+                    SidebarIcon::Plus,
+                    "Добавить файлы",
+                    210.0 * scale,
+                    scale,
+                ) {
                     self.choose_files();
                 }
 
@@ -913,7 +922,7 @@ impl MusicPlayerApp {
                 (12.0 * scale) as i8,
             ))
     }
-        /// Окно настроек и предупреждение об ОЗУ при включении трея.
+    /// Окно настроек и предупреждение об ОЗУ при включении трея.
     /// Обычные (немодальные) egui::Window, открываются по клику на шестерёнку.
     fn render_settings_window(&mut self, ctx: &egui::Context) {
         // Затемнение фона под модальными окнами.
@@ -942,7 +951,7 @@ impl MusicPlayerApp {
                 .show(ctx, |ui| {
                     let v = ui.visuals_mut();
                     v.override_text_color = Some(PRIMARY_TEXT);
-                    
+
                     // Цвета текста и иконок для всех состояний
                     v.widgets.noninteractive.fg_stroke.color = PRIMARY_TEXT;
                     v.widgets.inactive.fg_stroke.color = PRIMARY_TEXT;
@@ -953,17 +962,14 @@ impl MusicPlayerApp {
                     v.widgets.inactive.bg_fill = egui::Color32::from_rgb(45, 45, 45);
                     v.widgets.hovered.bg_fill = egui::Color32::from_rgb(60, 60, 60);
                     v.widgets.active.bg_fill = egui::Color32::from_rgb(70, 70, 70);
-                    
+
                     // Фон для чекбоксов (галочки)
                     v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(45, 45, 45);
                     v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(60, 60, 60);
                     v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(70, 70, 70);
 
                     let mut enabled = self.tray_enabled;
-                    if ui
-                        .checkbox(&mut enabled, "Сворачивать в трей")
-                        .changed()
-                    {
+                    if ui.checkbox(&mut enabled, "Сворачивать в трей").changed() {
                         if enabled {
                             // Сразу не включаем — сначала предупреждение.
                             self.pending_tray_warning = true;
@@ -990,10 +996,10 @@ impl MusicPlayerApp {
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .frame(Self::settings_window_frame(self.ui_scale))
-                                .show(ctx, |ui| {
+                .show(ctx, |ui| {
                     let v = ui.visuals_mut();
                     v.override_text_color = Some(PRIMARY_TEXT);
-                    
+
                     v.widgets.noninteractive.fg_stroke.color = PRIMARY_TEXT;
                     v.widgets.inactive.fg_stroke.color = PRIMARY_TEXT;
                     v.widgets.hovered.fg_stroke.color = PRIMARY_TEXT;
@@ -1002,7 +1008,7 @@ impl MusicPlayerApp {
                     v.widgets.inactive.bg_fill = egui::Color32::from_rgb(45, 45, 45);
                     v.widgets.hovered.bg_fill = egui::Color32::from_rgb(60, 60, 60);
                     v.widgets.active.bg_fill = egui::Color32::from_rgb(70, 70, 70);
-                    
+
                     v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(45, 45, 45);
                     v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(60, 60, 60);
                     v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(70, 70, 70);
@@ -1059,17 +1065,16 @@ impl MusicPlayerApp {
         let tracks = &self.tracks;
         let cover_textures = &mut self.cover_textures;
         const MAX_COVER_DECODES_PER_FRAME: usize = 4;
-let mut cover_decodes_this_frame: usize = 0;
-let cover_decodes_this_frame = &mut cover_decodes_this_frame;
+        let mut cover_decodes_this_frame: usize = 0;
+        let cover_decodes_this_frame = &mut cover_decodes_this_frame;
         let panel_response = egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(16, 14, 25))
                     .stroke(egui::Stroke::NONE)
-                             .inner_margin(egui::Margin::ZERO),
+                    .inner_margin(egui::Margin::ZERO),
             )
-                  .show_inside(ui, |ui| {
-
+            .show_inside(ui, |ui| {
                 // Пиксельные звёзды рисуются под таблицей: координаты стабильны,
                 // меняется только их яркость, а комета движется по времени.
                 // Звёзды рисуются ПОД таблицей. Если таблица занимает весь центр,
@@ -1114,8 +1119,7 @@ let cover_decodes_this_frame = &mut cover_decodes_this_frame;
                         egui::Stroke::new(0.0_f32, egui::Color32::TRANSPARENT);
                     ui.visuals_mut().widgets.hovered.weak_bg_fill =
                         egui::Color32::from_white_alpha(6);
-                    ui.visuals_mut().widgets.hovered.bg_fill =
-                        egui::Color32::from_white_alpha(6);
+                    ui.visuals_mut().widgets.hovered.bg_fill = egui::Color32::from_white_alpha(6);
 
                     // Колонки имеют фиксированные размеры; визуальные линии-разделители
                     // egui_extras скрываем, чтобы оставалась только наша линия под заголовками.
@@ -1238,7 +1242,7 @@ let cover_decodes_this_frame = &mut cover_decodes_this_frame;
                                     let is_selected = selected_track == Some(index);
                                     row.set_selected(is_selected);
 
-                                                                        row.col(|ui| {
+                                    row.col(|ui| {
                                         ui.style_mut().interaction.selectable_labels = false;
                                         ui.with_layout(
                                             egui::Layout::centered_and_justified(
@@ -1246,30 +1250,40 @@ let cover_decodes_this_frame = &mut cover_decodes_this_frame;
                                             ),
                                             |ui| {
                                                 // Сначала ищем без клонирования пути — на каждом кадре это экономит аллокации.
-                                                let mut cover_handle = cover_textures.get(&track.path).and_then(|(tex, _)| tex.clone());
+                                                let mut cover_handle = cover_textures
+                                                    .get(&track.path)
+                                                    .and_then(|(tex, _)| tex.clone());
 
                                                 if cover_handle.is_none()
                                                     && !cover_textures.contains_key(&track.path)
-                                                    && *cover_decodes_this_frame < MAX_COVER_DECODES_PER_FRAME
+                                                    && *cover_decodes_this_frame
+                                                        < MAX_COVER_DECODES_PER_FRAME
                                                 {
                                                     // Если обложки нет в кэше, грузим её.
                                                     // Декодируем только 64x64, чтобы не жрать память.
                                                     let tex = library::read_cover(&track.path)
-                                                        .and_then(|bytes| decode_pixel_cover(ui.ctx(), &bytes));
-                                                    cover_textures.insert(track.path.clone(), (tex.clone(), Instant::now()));
+                                                        .and_then(|bytes| {
+                                                            decode_pixel_cover(ui.ctx(), &bytes)
+                                                        });
+                                                    cover_textures.insert(
+                                                        track.path.clone(),
+                                                        (tex.clone(), Instant::now()),
+                                                    );
                                                     cover_handle = tex;
                                                     *cover_decodes_this_frame += 1;
                                                 } else {
                                                     // Обновляем время последнего доступа (для LRU).
-                                                    if let Some((_, last_access)) = cover_textures.get_mut(&track.path) {
+                                                    if let Some((_, last_access)) =
+                                                        cover_textures.get_mut(&track.path)
+                                                    {
                                                         *last_access = Instant::now();
                                                     }
                                                 }
 
-                                                let cover_size = (32.0 * scale)
-                                                    .min(36.0)
-                                                    .min((cover_column_width - 4.0 * compact_scale)
-                                                        .max(1.0));
+                                                let cover_size = (32.0 * scale).min(36.0).min(
+                                                    (cover_column_width - 4.0 * compact_scale)
+                                                        .max(1.0),
+                                                );
                                                 if let Some(texture) = cover_handle.as_ref() {
                                                     ui.add_sized(
                                                         egui::vec2(cover_size, cover_size),
@@ -1282,7 +1296,10 @@ let cover_decodes_this_frame = &mut cover_decodes_this_frame;
                                                     let fallback = format!("{:02}", index + 1);
                                                     ui.label(
                                                         egui::RichText::new(fallback)
-                                                            .size(13.0 * scale * compact_scale.max(0.1))
+                                                            .size(
+                                                                13.0 * scale
+                                                                    * compact_scale.max(0.1),
+                                                            )
                                                             .color(if is_current {
                                                                 ACCENT
                                                             } else {
@@ -1344,24 +1361,30 @@ let cover_decodes_this_frame = &mut cover_decodes_this_frame;
                                                 egui::Direction::LeftToRight,
                                             ),
                                             |ui| {
-                                                let icon_size = 14.0 * scale * compact_scale.max(0.1);
-                                                let hit_size = 22.0 * scale * compact_scale.max(0.1);
-                                                let (delete_rect, delete_button) = ui.allocate_exact_size(
-                                                    egui::vec2(hit_size, hit_size),
-                                                    egui::Sense::click(),
-                                                );
+                                                let icon_size =
+                                                    14.0 * scale * compact_scale.max(0.1);
+                                                let hit_size =
+                                                    22.0 * scale * compact_scale.max(0.1);
+                                                let (delete_rect, delete_button) = ui
+                                                    .allocate_exact_size(
+                                                        egui::vec2(hit_size, hit_size),
+                                                        egui::Sense::click(),
+                                                    );
                                                 draw_trash_icon(
                                                     ui.painter(),
                                                     delete_rect.center(),
                                                     icon_size,
-                                                    if delete_button.hovered() { ACCENT } else { MUTED_TEXT },
+                                                    if delete_button.hovered() {
+                                                        ACCENT
+                                                    } else {
+                                                        MUTED_TEXT
+                                                    },
                                                 );
                                                 if delete_button.clicked() {
                                                     delete_index = Some(index);
                                                 }
-                                                delete_button.on_hover_text(
-                                                    "Удалить трек из плейлиста",
-                                                );
+                                                delete_button
+                                                    .on_hover_text("Удалить трек из плейлиста");
                                             },
                                         );
                                     });
@@ -1382,7 +1405,7 @@ let cover_decodes_this_frame = &mut cover_decodes_this_frame;
                                                     0, 150, 255, 82,
                                                 ),
                                             ),
-                                            egui::StrokeKind::Middle
+                                            egui::StrokeKind::Middle,
                                         );
                                     }
                                     if response.clicked() {
@@ -1399,21 +1422,21 @@ let cover_decodes_this_frame = &mut cover_decodes_this_frame;
 
         self.central_rect = panel_response.response.rect;
 
-const MAX_COVERS: usize = 200;
-while self.cover_textures.len() > MAX_COVERS {
-    let oldest_key = self
-        .cover_textures
-        .iter()
-        .min_by_key(|(_, (_, last_access))| *last_access)
-        .map(|(k, _)| k.clone());
+        const MAX_COVERS: usize = 200;
+        while self.cover_textures.len() > MAX_COVERS {
+            let oldest_key = self
+                .cover_textures
+                .iter()
+                .min_by_key(|(_, (_, last_access))| *last_access)
+                .map(|(k, _)| k.clone());
 
-    match oldest_key {
-        Some(k) => {
-            self.cover_textures.remove(&k);
+            match oldest_key {
+                Some(k) => {
+                    self.cover_textures.remove(&k);
+                }
+                None => break,
+            }
         }
-        None => break,
-    }
-}
         // Все заимствования таблицы завершены — теперь можно менять self.
         if let Some(index) = delete_index {
             self.delete_track(index);
@@ -1448,17 +1471,16 @@ while self.cover_textures.len() > MAX_COVERS {
             .resizable(false)
             .show_separator_line(false)
             .frame(
-    egui::Frame::NONE
-        .fill(CONTROL_BG)
-        .inner_margin(egui::Margin {
-            left: (6.0 * scale) as i8,
-            right: (6.0 * scale) as i8,
-            top: (8.0 * scale) as i8,
-            bottom: 0,
-        }),
-)
+                egui::Frame::NONE
+                    .fill(CONTROL_BG)
+                    .inner_margin(egui::Margin {
+                        left: (6.0 * scale) as i8,
+                        right: (6.0 * scale) as i8,
+                        top: (8.0 * scale) as i8,
+                        bottom: 0,
+                    }),
+            )
             .show_inside(ui, |ui| {
-
                 let available_width = ui.available_width().max(1.0);
                 let content_height = ui.available_height().max(1.0);
 
@@ -1485,7 +1507,10 @@ while self.cover_textures.len() > MAX_COVERS {
                             if let Some(texture) = &cover_texture {
                                 left.add_sized(
                                     egui::vec2(cover_size, cover_size),
-                                    egui::Image::new((texture.id(), egui::vec2(cover_size, cover_size))),
+                                    egui::Image::new((
+                                        texture.id(),
+                                        egui::vec2(cover_size, cover_size),
+                                    )),
                                 );
                             } else {
                                 let (cover_rect, _response) = left.allocate_exact_size(
@@ -1505,7 +1530,9 @@ while self.cover_textures.len() > MAX_COVERS {
                                 );
                             }
 
-                            left.add_space((8.0 * layout_scale).min(left.available_width().max(0.0)));
+                            left.add_space(
+                                (8.0 * layout_scale).min(left.available_width().max(0.0)),
+                            );
                             let info_width = left.available_width().max(1.0);
 
                             left.allocate_ui_with_layout(
@@ -1520,7 +1547,10 @@ while self.cover_textures.len() > MAX_COVERS {
                                         .and_then(|index| self.tracks.get(index))
                                         .map(|track| (track.title.clone(), track.artist.clone()))
                                         .unwrap_or_else(|| {
-                                            ("Нет воспроизводимого трека".to_string(), String::new())
+                                            (
+                                                "Нет воспроизводимого трека".to_string(),
+                                                String::new(),
+                                            )
                                         });
 
                                     info.add(
@@ -1563,9 +1593,11 @@ while self.cover_textures.len() > MAX_COVERS {
                                         time_ui.add_sized(
                                             egui::vec2(time_width, 15.0 * layout_scale),
                                             egui::Label::new(
-                                                egui::RichText::new(format_duration(audio_state.position))
-                                                    .size(10.0 * layout_scale)
-                                                    .color(MUTED_TEXT),
+                                                egui::RichText::new(format_duration(
+                                                    audio_state.position,
+                                                ))
+                                                .size(10.0 * layout_scale)
+                                                .color(MUTED_TEXT),
                                             ),
                                         );
 
@@ -1595,7 +1627,9 @@ while self.cover_textures.len() > MAX_COVERS {
                                             if !self.seek_dragging {
                                                 let seek_cooldown_active = self
                                                     .last_seek_time
-                                                    .map(|last| last.elapsed() < Duration::from_millis(500))
+                                                    .map(|last| {
+                                                        last.elapsed() < Duration::from_millis(500)
+                                                    })
                                                     .unwrap_or(false);
                                                 if !seek_cooldown_active {
                                                     self.seek_value = audio_state
@@ -1673,7 +1707,11 @@ while self.cover_textures.len() > MAX_COVERS {
 
                             center.add_space(4.0 * layout_scale);
 
-                            if play_pause_button(center, audio_state.is_playing, 48.0 * layout_scale) {
+                            if play_pause_button(
+                                center,
+                                audio_state.is_playing,
+                                48.0 * layout_scale,
+                            ) {
                                 // Ручное действие пользователя — начинаем счёт
                                 // ошибок заново.
                                 self.error_streak = 0;
@@ -1697,44 +1735,44 @@ while self.cover_textures.len() > MAX_COVERS {
                         },
                     );
 
-                   // --- ПРАВАЯ ЗОНА: громкость у самого правого края ---
-ui.allocate_ui_with_layout(
-    egui::vec2(right_width, content_height),
-    egui::Layout::right_to_left(egui::Align::Center),
-    |right| {
-        right.spacing_mut().item_spacing.x = 0.0;
+                    // --- ПРАВАЯ ЗОНА: громкость у самого правого края ---
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_width, content_height),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |right| {
+                            right.spacing_mut().item_spacing.x = 0.0;
 
-        let label_width = 85.0 * layout_scale;
-        let slider_width = 45.0 * layout_scale;
-        let gap = 6.0 * layout_scale;
-        let avail = right.available_width();
-        let show_label = avail >= (label_width + gap + slider_width + 4.0);
+                            let label_width = 85.0 * layout_scale;
+                            let slider_width = 45.0 * layout_scale;
+                            let gap = 6.0 * layout_scale;
+                            let avail = right.available_width();
+                            let show_label = avail >= (label_width + gap + slider_width + 4.0);
 
-        if show_label {
-                       right.add_sized(
-                egui::vec2(label_width, 18.0 * layout_scale),
-                egui::Label::new(
-                    egui::RichText::new("Громкость")
-                        .size(14.0 * layout_scale)
-                        .color(MUTED_TEXT),
-                )
-                .truncate(),
-            );
-            right.add_space(gap);
-        }
+                            if show_label {
+                                right.add_sized(
+                                    egui::vec2(label_width, 18.0 * layout_scale),
+                                    egui::Label::new(
+                                        egui::RichText::new("Громкость")
+                                            .size(14.0 * layout_scale)
+                                            .color(MUTED_TEXT),
+                                    )
+                                    .truncate(),
+                                );
+                                right.add_space(gap);
+                            }
 
-        let volume_response = thin_slider(
-            right,
-            &mut self.volume,
-            0.0..=1.0,
-            egui::vec2(slider_width, 15.0 * layout_scale),
-            layout_scale,
-        );
-if volume_response.dragged() || volume_response.clicked() {
-            self.audio.send(AudioCommand::SetVolume(self.volume));
-        }
-    },
-);
+                            let volume_response = thin_slider(
+                                right,
+                                &mut self.volume,
+                                0.0..=1.0,
+                                egui::vec2(slider_width, 15.0 * layout_scale),
+                                layout_scale,
+                            );
+                            if volume_response.dragged() || volume_response.clicked() {
+                                self.audio.send(AudioCommand::SetVolume(self.volume));
+                            }
+                        },
+                    );
                 });
             });
 
@@ -1778,21 +1816,11 @@ if volume_response.dragged() || volume_response.clicked() {
 
         // Ctrl+←/→: предыдущий/следующий трек. Повтор разрешён: удержание
         // стрелки удобно листает треки.
-        if consume_key(
-            ctx,
-            egui::Modifiers::COMMAND,
-            egui::Key::ArrowLeft,
-            true,
-        ) {
+        if consume_key(ctx, egui::Modifiers::COMMAND, egui::Key::ArrowLeft, true) {
             self.error_streak = 0;
             self.prev_track();
         }
-        if consume_key(
-            ctx,
-            egui::Modifiers::COMMAND,
-            egui::Key::ArrowRight,
-            true,
-        ) {
+        if consume_key(ctx, egui::Modifiers::COMMAND, egui::Key::ArrowRight, true) {
             self.error_streak = 0;
             self.next_track();
         }
@@ -1800,20 +1828,10 @@ if volume_response.dragged() || volume_response.clicked() {
         // Ctrl+↑/↓: громкость шагом 5%. На диск не пишем каждый кадр —
         // это сделает штатный 30-секундный таймер или выход.
         let mut volume_delta = 0.0_f32;
-        if consume_key(
-            ctx,
-            egui::Modifiers::COMMAND,
-            egui::Key::ArrowUp,
-            true,
-        ) {
+        if consume_key(ctx, egui::Modifiers::COMMAND, egui::Key::ArrowUp, true) {
             volume_delta += 0.05;
         }
-        if consume_key(
-            ctx,
-            egui::Modifiers::COMMAND,
-            egui::Key::ArrowDown,
-            true,
-        ) {
+        if consume_key(ctx, egui::Modifiers::COMMAND, egui::Key::ArrowDown, true) {
             volume_delta -= 0.05;
         }
         if volume_delta != 0.0 {
@@ -1903,8 +1921,7 @@ impl eframe::App for MusicPlayerApp {
                 egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(35, 43, 65)); // BORDER
             style.visuals.widgets.noninteractive.fg_stroke.color =
                 egui::Color32::from_rgb(225, 235, 250); // PRIMARY_TEXT
-            style.visuals.widgets.inactive.fg_stroke.color =
-                egui::Color32::from_rgb(225, 235, 250);
+            style.visuals.widgets.inactive.fg_stroke.color = egui::Color32::from_rgb(225, 235, 250);
         });
 
         ui.painter().rect_filled(
@@ -1974,7 +1991,7 @@ impl eframe::App for MusicPlayerApp {
 
         self.render_settings_window(&ctx);
 
-                let zoom_delta = ctx.input(|i| i.zoom_delta());
+        let zoom_delta = ctx.input(|i| i.zoom_delta());
         if zoom_delta != 1.0 {
             self.pending_zoom += zoom_delta.ln();
             let step_ln = 1.05_f32.ln();
@@ -2003,25 +2020,24 @@ impl eframe::App for MusicPlayerApp {
         // сфокусированные виджеты их уже не увидят.
         self.handle_hotkeys(&ctx, &audio_state);
 
-    // Правка А: пересчитываем стиль только при изменении ui_scale,
+        // Правка А: пересчитываем стиль только при изменении ui_scale,
         // а не каждый кадр. base_style — кастомный стиль из main.rs.
 
-    if (self.ui_scale - self.last_ui_scale).abs() > 0.0001 {
-    let mut style = self.base_style.clone();
-    for font in style.text_styles.values_mut() {
-        font.size *= self.ui_scale;
-    }
-    style.spacing.item_spacing *= self.ui_scale;
-    style.spacing.button_padding *= self.ui_scale;
-    style.spacing.interact_size *= self.ui_scale;
-    style.spacing.slider_width *= self.ui_scale;
-    ctx.set_global_style(style);
-    self.last_ui_scale = self.ui_scale;
-    }
+        if (self.ui_scale - self.last_ui_scale).abs() > 0.0001 {
+            let mut style = self.base_style.clone();
+            for font in style.text_styles.values_mut() {
+                font.size *= self.ui_scale;
+            }
+            style.spacing.item_spacing *= self.ui_scale;
+            style.spacing.button_padding *= self.ui_scale;
+            style.spacing.interact_size *= self.ui_scale;
+            style.spacing.slider_width *= self.ui_scale;
+            ctx.set_global_style(style);
+            self.last_ui_scale = self.ui_scale;
+        }
         self.render_sidebar(ui);
         self.render_control_panel(ui);
         self.render_track_table(ui);
-
 
         let (visible, minimized) = ctx.input(|i| {
             let vp = i.viewport();
@@ -2044,7 +2060,6 @@ impl eframe::App for MusicPlayerApp {
         };
         ctx.request_repaint_after(repaint_delay);
 
-
         use egui::emath::GuiRounding as _;
 
         let ppp = ctx.pixels_per_point();
@@ -2058,7 +2073,6 @@ impl eframe::App for MusicPlayerApp {
         ));
 
         if self.sidebar_rect != egui::Rect::NOTHING {
-
             let split_x = self.sidebar_rect.right().round_to_pixel_center(ppp);
             painter.vline(split_x, self.sidebar_rect.y_range(), line_stroke);
             if self.central_rect != egui::Rect::NOTHING {
@@ -2076,8 +2090,15 @@ impl eframe::App for MusicPlayerApp {
 
         if self.control_panel_rect != egui::Rect::NOTHING {
             let split_y = self.control_panel_rect.top().round_to_pixel_center(ppp);
-            let left_x = self.sidebar_rect.right().min(self.control_panel_rect.left());
-            painter.hline(left_x..=self.control_panel_rect.right(), split_y, line_stroke);
+            let left_x = self
+                .sidebar_rect
+                .right()
+                .min(self.control_panel_rect.left());
+            painter.hline(
+                left_x..=self.control_panel_rect.right(),
+                split_y,
+                line_stroke,
+            );
         }
     }
 
@@ -2283,10 +2304,7 @@ fn paint_pixel_stars(painter: &egui::Painter, rect: egui::Rect, time: f64) {
                 }
 
                 painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(px, py),
-                        egui::vec2(w, pixel_size),
-                    ),
+                    egui::Rect::from_min_size(egui::pos2(px, py), egui::vec2(w, pixel_size)),
                     egui::CornerRadius::ZERO,
                     color,
                 );
@@ -2299,7 +2317,13 @@ fn paint_pixel_stars(painter: &egui::Painter, rect: egui::Rect, time: f64) {
         let hash = pixel_hash(index.wrapping_add(0x9E37_79B9));
         let nx = (hash & 0xFFFF) as f32 / 65_535.0;
         let ny = ((hash >> 16) & 0xFFFF) as f32 / 65_535.0;
-        let size = if hash % 5 == 0 { 3.0_f32 } else if hash % 3 == 0 { 2.0_f32 } else { 1.0_f32 };
+        let size = if hash % 5 == 0 {
+            3.0_f32
+        } else if hash % 3 == 0 {
+            2.0_f32
+        } else {
+            1.0_f32
+        };
 
         let phase = time as f32 * 0.42 + index as f32 * 1.731 + hash_unit(hash) * 10.0;
         let alpha = (30.0_f32 + phase.sin() * 10.0_f32).round() as u8;
@@ -2359,10 +2383,7 @@ fn paint_pixel_comet(painter: &egui::Painter, rect: egui::Rect, time: f64) {
     let travel_x_norm = 0.16 + hash_unit(seed ^ 0x967A_889B) * 0.22;
     let travel_y_norm = 1.12 - start_y_norm;
 
-    let travel = egui::vec2(
-        rect.width() * travel_x_norm,
-        rect.height() * travel_y_norm,
-    );
+    let travel = egui::vec2(rect.width() * travel_x_norm, rect.height() * travel_y_norm);
     let head = egui::pos2(
         rect.left() + rect.width() * start_x_norm + travel.x * progress,
         rect.top() + rect.height() * start_y_norm + travel.y * progress,
@@ -2398,8 +2419,6 @@ fn paint_pixel_comet(painter: &egui::Painter, rect: egui::Rect, time: f64) {
     painter.rect_filled(core_rect, egui::CornerRadius::ZERO, egui::Color32::WHITE);
 }
 
-
-
 /// Текст заголовка таблицы; использует Pixelify Sans из семейства Proportional.
 fn table_header_text(label: &str, scale: f32) -> egui::RichText {
     egui::RichText::new(label)
@@ -2411,9 +2430,8 @@ fn table_header_text(label: &str, scale: f32) -> egui::RichText {
 /// Используется для плавного hover-перехода фона квадратных кнопок.
 fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
     let t = t.clamp(0.0, 1.0);
-    let lerp_channel = |from: u8, to: u8| -> u8 {
-        (from as f32 + (to as f32 - from as f32) * t).round() as u8
-    };
+    let lerp_channel =
+        |from: u8, to: u8| -> u8 { (from as f32 + (to as f32 - from as f32) * t).round() as u8 };
     egui::Color32::from_rgb(
         lerp_channel(a.r(), b.r()),
         lerp_channel(a.g(), b.g()),
@@ -2464,7 +2482,8 @@ fn thin_slider(
             track.min,
             egui::pos2(rect.left() + rect.width() * t, track.max.y),
         );
-        ui.painter().rect_filled(filled, egui::CornerRadius::ZERO, ACCENT);
+        ui.painter()
+            .rect_filled(filled, egui::CornerRadius::ZERO, ACCENT);
     }
 
     if response.hovered() || response.dragged() {
@@ -2484,14 +2503,11 @@ fn thin_slider(
 }
 
 fn play_pause_button(ui: &mut egui::Ui, playing: bool, size: f32) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
 
-    let hover_t = ui.ctx().animate_bool_with_time(
-        response.id.with("hover"),
-        response.hovered(),
-        0.15,
-    );
+    let hover_t =
+        ui.ctx()
+            .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.15);
     let press_t = ui.ctx().animate_bool_with_time(
         response.id.with("press"),
         response.is_pointer_button_down_on(),
@@ -2508,9 +2524,8 @@ fn play_pause_button(ui: &mut egui::Ui, playing: bool, size: f32) -> bool {
         btn_rect,
         egui::CornerRadius::ZERO,
         egui::Stroke::new(1.0_f32 * (size / 48.0), BUTTON_BORDER),
-        egui::StrokeKind::Middle
+        egui::StrokeKind::Middle,
     );
-    
 
     let icon_color = egui::Color32::from_rgb(240, 245, 255);
     let center = btn_rect.center();
@@ -2527,10 +2542,8 @@ fn play_pause_button(ui: &mut egui::Ui, playing: bool, size: f32) -> bool {
 
         for bar_index in 0..2 {
             let x = left + bar_index as f32 * (bar_width + gap);
-            let bar_rect = egui::Rect::from_min_size(
-                egui::pos2(x, top),
-                egui::vec2(bar_width, bar_height),
-            );
+            let bar_rect =
+                egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(bar_width, bar_height));
             painter.rect_filled(bar_rect, egui::CornerRadius::ZERO, icon_color);
         }
     } else {
@@ -2545,10 +2558,7 @@ fn play_pause_button(ui: &mut egui::Ui, playing: bool, size: f32) -> bool {
         for (row, width) in PLAY_TRIANGLE.iter().enumerate() {
             for col in 0..*width {
                 let pixel_rect = egui::Rect::from_min_size(
-                    egui::pos2(
-                        left + col as f32 * pixel,
-                        top + row as f32 * pixel,
-                    ),
+                    egui::pos2(left + col as f32 * pixel, top + row as f32 * pixel),
                     egui::vec2(pixel, pixel),
                 );
                 painter.rect_filled(pixel_rect, egui::CornerRadius::ZERO, icon_color);
@@ -2560,26 +2570,25 @@ fn play_pause_button(ui: &mut egui::Ui, playing: bool, size: f32) -> bool {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    let label = if playing { "Пауза" } else { "Воспроизвести" };
+    let label = if playing {
+        "Пауза"
+    } else {
+        "Воспроизвести"
+    };
     response.on_hover_text(label).clicked()
 }
 
 fn skip_button(ui: &mut egui::Ui, forward: bool, size: f32) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
 
-    let hover_t = ui.ctx().animate_bool_with_time(
-        response.id.with("hover"),
-        response.hovered(),
-        0.15,
-    );
+    let hover_t =
+        ui.ctx()
+            .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.15);
 
     // При наведении увеличиваем только отрисованную кнопку вокруг её центра;
     // занимаемое в layout место остаётся неизменным.
     let hover_scale = 1.0 + 0.06 * hover_t;
-    let visual_rect = egui::Rect::from_center_size(
-        rect.center(),
-        rect.size() * hover_scale,
-    );
+    let visual_rect = egui::Rect::from_center_size(rect.center(), rect.size() * hover_scale);
 
     // Используем ту же синюю палитру, что и у Play/Pause.
     let bg = lerp_color(PLAY_BTN_BG, PLAY_BTN_BG_HOVER, hover_t);
@@ -2590,12 +2599,12 @@ fn skip_button(ui: &mut egui::Ui, forward: bool, size: f32) -> bool {
         visual_rect,
         egui::CornerRadius::ZERO,
         egui::Stroke::new(1.0_f32 * (size / 32.0), BUTTON_BORDER),
-        egui::StrokeKind::Middle
+        egui::StrokeKind::Middle,
     );
 
     // Треугольник и вертикальная черта образуют симметричную skip-иконку.
     // Вся группа рассчитывается как один габарит и точно центрируется.
-        // Пиксельная стрелка: набор вертикальных полос разной высоты,
+    // Пиксельная стрелка: набор вертикальных полос разной высоты,
     // которые вместе образуют ступенчатый треугольник.
     let color = egui::Color32::WHITE;
     let unit = (size * 0.08).max(1.5);
@@ -2641,11 +2650,9 @@ fn skip_button(ui: &mut egui::Ui, forward: bool, size: f32) -> bool {
 fn repeat_button(ui: &mut egui::Ui, mode: PlayMode, size: f32) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
 
-    let hover_t = ui.ctx().animate_bool_with_time(
-        response.id.with("hover"),
-        response.hovered(),
-        0.15,
-    );
+    let hover_t =
+        ui.ctx()
+            .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.15);
     let bg = lerp_color(PLAY_BTN_BG, PLAY_BTN_BG_HOVER, hover_t);
     let painter = ui.painter();
     painter.rect_filled(rect, egui::CornerRadius::ZERO, bg);
@@ -2653,14 +2660,18 @@ fn repeat_button(ui: &mut egui::Ui, mode: PlayMode, size: f32) -> bool {
         rect,
         egui::CornerRadius::ZERO,
         egui::Stroke::new(1.0_f32 * (size / 32.0), BUTTON_BORDER),
-        egui::StrokeKind::Middle
+        egui::StrokeKind::Middle,
     );
 
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    let color = if mode == PlayMode::Normal { MUTED_TEXT } else { ACCENT };
+    let color = if mode == PlayMode::Normal {
+        MUTED_TEXT
+    } else {
+        ACCENT
+    };
     let pixel = (size * 0.0625).max(1.8 * (size / 32.0));
     let grid_size = 11.0 * pixel;
     let left = rect.center().x - grid_size * 0.5;
@@ -2746,7 +2757,7 @@ fn draw_music_note_icon(
     color: egui::Color32,
 ) {
     let unit = (size / 12.0).max(1.0);
-    
+
     // Сдвигаем всю иконку влево, чтобы она была визуально по центру.
     // Без этого штиль и флажок уводят ноту вправо.
     let offset = center - egui::vec2(unit * 1.0, 0.0);
@@ -2777,12 +2788,7 @@ fn draw_music_note_icon(
     painter.rect_filled(head, egui::CornerRadius::ZERO, color);
 }
 
-fn draw_trash_icon(
-    painter: &egui::Painter,
-    center: egui::Pos2,
-    size: f32,
-    color: egui::Color32,
-) {
+fn draw_trash_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: egui::Color32) {
     let unit = (size / 10.0).max(1.0);
 
     let lid = egui::Rect::from_min_size(
@@ -2804,7 +2810,7 @@ fn draw_trash_icon(
         body,
         egui::CornerRadius::ZERO,
         egui::Stroke::new(1.2_f32 * (size / 14.0).max(0.5), color),
-        egui::StrokeKind::Middle
+        egui::StrokeKind::Middle,
     );
 
     for offset in [-unit * 1.2, 0.0, unit * 1.2] {
@@ -2816,7 +2822,13 @@ fn draw_trash_icon(
     }
 }
 
-fn sidebar_button(ui: &mut egui::Ui, icon: SidebarIcon, label: &str, width: f32, scale: f32) -> bool {
+fn sidebar_button(
+    ui: &mut egui::Ui,
+    icon: SidebarIcon,
+    label: &str,
+    width: f32,
+    scale: f32,
+) -> bool {
     let height = 32.0 * scale;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
 
@@ -2830,7 +2842,8 @@ fn sidebar_button(ui: &mut egui::Ui, icon: SidebarIcon, label: &str, width: f32,
         egui::Color32::from_rgb(38, 30, 72),
         hover_t,
     );
-    ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, button_bg);
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::ZERO, button_bg);
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -2880,11 +2893,21 @@ fn draw_sidebar_icon(
                 center + egui::vec2(-size * 0.5, -size * 0.3),
                 egui::vec2(size, size * 0.75),
             );
-            painter.rect_stroke(body, egui::CornerRadius::ZERO, egui::Stroke::new(1.4_f32 * (size / 13.0), color), egui::StrokeKind::Middle);
+            painter.rect_stroke(
+                body,
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(1.4_f32 * (size / 13.0), color),
+                egui::StrokeKind::Middle,
+            );
         }
         SidebarIcon::Plus => {
             let body = egui::Rect::from_center_size(center, egui::vec2(size * 0.95, size * 0.95));
-            painter.rect_stroke(body, egui::CornerRadius::ZERO, egui::Stroke::new(1.3_f32 * (size / 13.0), color), egui::StrokeKind::Middle);
+            painter.rect_stroke(
+                body,
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(1.3_f32 * (size / 13.0), color),
+                egui::StrokeKind::Middle,
+            );
             painter.line_segment(
                 [
                     center + egui::vec2(-size * 0.22, 0.0),
@@ -2907,8 +2930,7 @@ fn draw_sidebar_icon(
 /// едином стиле с остальными кастомными виджетами (рисуется через Painter).
 fn sidebar_gear_button(ui: &mut egui::Ui, scale: f32) -> bool {
     let size = 24.0 * scale;
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
 
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2937,9 +2959,9 @@ fn draw_gear_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color:
 
     // 4 прямых зубца (более длинные)
     paint_rect(0.0, -5.0, 2.0, 3.0, color);
-    paint_rect(0.0,  5.0, 2.0, 3.0, color);
+    paint_rect(0.0, 5.0, 2.0, 3.0, color);
     paint_rect(-5.0, 0.0, 3.0, 2.0, color);
-    paint_rect( 5.0, 0.0, 3.0, 2.0, color);
+    paint_rect(5.0, 0.0, 3.0, 2.0, color);
 
     // 4 угловых зубца (смещены наружу)
     for sx in [-1.0_f32, 1.0] {
@@ -3008,11 +3030,7 @@ mod hotkey_tests {
         };
 
         let input = egui::RawInput {
-            events: vec![key_event(
-                egui::Key::ArrowRight,
-                false,
-                windows_ctrl,
-            )],
+            events: vec![key_event(egui::Key::ArrowRight, false, windows_ctrl)],
             ..Default::default()
         };
 

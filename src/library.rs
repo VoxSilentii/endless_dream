@@ -1,5 +1,5 @@
 use lofty::Picture;
-use lofty::{read_from_path, Accessor, AudioFile, ItemKey, TaggedFileExt};
+use lofty::{Accessor, AudioFile, ItemKey, TaggedFileExt, read_from_path};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -124,16 +124,11 @@ fn mostly_cyrillic(value: &str) -> bool {
 }
 
 fn fix_tag_encoding(value: &str) -> String {
-
-    let has_latin_mojibake = value.chars().any(|c| {
-        matches!(c, 'À'..='ÿ' | 'Ā'..='ſ')
-    });
-    let has_normal_cyrillic = value.chars().any(|c| {
-        ('\u{0400}'..='\u{04FF}').contains(&c)
-    });
+    let has_latin_mojibake = value.chars().any(|c| matches!(c, 'À'..='ÿ' | 'Ā'..='ſ'));
+    let has_normal_cyrillic = value
+        .chars()
+        .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
     let has_mojibake = has_latin_mojibake && !has_normal_cyrillic;
-
-   
 
     if !has_mojibake {
         return value.to_string();
@@ -148,7 +143,7 @@ fn fix_tag_encoding(value: &str) -> String {
     }
 
     let bytes: Vec<u8> = value.chars().map(|c| c as u32 as u8).collect();
-    
+
     // Попытка 1: CP1251. Принимаем только «почти полностью русский» текст:
     // у латиницы с диакритикой CP1251 тоже даёт пару кириллических букв.
     let (decoded_1251, _, had_errors_1251) = encoding_rs::WINDOWS_1251.decode(&bytes);
@@ -157,14 +152,10 @@ fn fix_tag_encoding(value: &str) -> String {
     }
 
     value.to_string()
-
 }
 fn sanitize_tag_value(value: &str) -> Option<String> {
     let before_nul = value.split('\0').next().unwrap_or("");
-    let cleaned: String = before_nul
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
+    let cleaned: String = before_nul.chars().filter(|c| !c.is_control()).collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         None
@@ -198,7 +189,9 @@ pub fn read_track(path: &Path) -> Result<Track, String> {
     let tagged_file = read_from_path(path).map_err(|err| format!("Ошибка чтения тегов: {err}"))?;
 
     let duration = tagged_file.properties().duration();
-    let tag = tagged_file.primary_tag().or_else(|| tagged_file.first_tag());
+    let tag = tagged_file
+        .primary_tag()
+        .or_else(|| tagged_file.first_tag());
 
     let mut title = file_name;
     let mut artist = "Unknown Artist".to_string();
@@ -263,7 +256,9 @@ pub fn read_cover(path: &Path) -> Option<Vec<u8>> {
     }
 
     let tagged_file = read_from_path(path).ok()?;
-    let tag = tagged_file.primary_tag().or_else(|| tagged_file.first_tag())?;
+    let tag = tagged_file
+        .primary_tag()
+        .or_else(|| tagged_file.first_tag())?;
 
     let picture: &Picture = tag.pictures().first()?;
     Some(picture.data().to_vec())
