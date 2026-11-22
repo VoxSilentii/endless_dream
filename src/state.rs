@@ -46,8 +46,11 @@ pub struct SavedState {
     pub last_opened_dir: Option<PathBuf>,
 }
 
+/// Громкость по умолчанию для новых установок.
+pub(crate) const DEFAULT_VOLUME: f32 = 0.7;
+
 fn default_volume() -> f32 {
-    0.7
+    DEFAULT_VOLUME
 }
 
 fn default_ui_scale() -> f32 {

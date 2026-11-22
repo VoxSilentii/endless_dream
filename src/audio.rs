@@ -1,5 +1,7 @@
 use rodio::{Decoder, OutputStream, Sink, Source};
 
+use crate::state::DEFAULT_VOLUME;
+
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufReader;
@@ -27,11 +29,47 @@ fn sanitize_track_gain(gain: f32) -> f32 {
     }
 }
 
+/// ReplayGain текущего трека.
+///
+/// Отдельный тип, чтобы инвариант «gain сбрасывается перед новым Play и не
+/// переживает Stop» был явным и тестируемым: если файл не откроется, в поле
+/// останется нейтральный 1.0, а не коррекция предыдущего трека.
+#[derive(Debug)]
+struct TrackGain {
+    value: f32,
+}
+
+impl TrackGain {
+    fn new() -> Self {
+        Self { value: 1.0 }
+    }
+
+    /// Сбрасывает коррекцию перед открытием нового трека.
+    fn reset(&mut self) {
+        self.value = 1.0;
+    }
+
+    /// Применяет тег и возвращает итоговый коэффициент для `Sink`.
+    fn apply(&mut self, replay_gain: f32) -> f32 {
+        self.value = sanitize_track_gain(replay_gain);
+        self.value
+    }
+
+    fn value(&self) -> f32 {
+        self.value
+    }
+}
+
 /// Блокирует состояние и логирует отравленный mutex.
 ///
 /// Раньше `if let Ok(..)` молча игнорировал панику другого потока:
 /// плеер «зависал» без единой строки в логе. Пишем только первое
 /// сообщение, чтобы не заспамить stderr в горячем цикле.
+///
+/// Хелпер намеренно привязан к `AudioState`: у трея и `wake_ctx` другая
+/// семантика (там нет `AudioState::default()`), поэтому при добавлении
+/// логирования в main.rs/ui.rs его стоит обобщить в `util.rs`, а не
+/// копировать этот код.
 fn lock_state(state: &Mutex<AudioState>) -> Option<MutexGuard<'_, AudioState>> {
     match state.lock() {
         Ok(guard) => Some(guard),
@@ -90,7 +128,7 @@ impl Default for AudioState {
             is_paused: false,
             position: Duration::ZERO,
             duration: Duration::ZERO,
-            volume: 0.7,
+            volume: DEFAULT_VOLUME,
             error: None,
             finished: false,
             error_is_fatal: false,
@@ -155,10 +193,10 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
 
     let mut sink: Option<Sink> = None;
     let mut current_duration = Duration::ZERO;
-    let mut volume = 0.7_f32;
+    let mut volume = DEFAULT_VOLUME;
     // ReplayGain текущего трека. Храним отдельно от `volume`, иначе
     // `SetVolume` затирал бы коррекцию при первом движении слайдера.
-    let mut current_track_gain = 1.0_f32;
+    let mut track_gain = TrackGain::new();
     // Команды, отложенные коалесингом `Play` (см. `queue_command`).
     let mut pending: VecDeque<AudioCommand> = VecDeque::new();
 
@@ -200,6 +238,7 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                     if let Some(old_sink) = sink.take() {
                         old_sink.stop();
                     }
+                    track_gain.reset();
 
                     // Большие файлы не открываем: Decoder::new/total_duration()
                     // умеют сканировать весь файл и блокировать аудиопоток
@@ -256,9 +295,8 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                                             // ReplayGain применяем только при
                                             // запуске трека и запоминаем, чтобы
                                             // SetVolume не сбрасывал коррекцию.
-                                            let track_gain = sanitize_track_gain(replay_gain);
-                                            current_track_gain = track_gain;
-                                            new_sink.set_volume(volume * current_track_gain);
+                                            let track_gain = track_gain.apply(replay_gain);
+                                            new_sink.set_volume(volume * track_gain);
                                             new_sink.append(source);
 
                                             current_duration = duration;
@@ -333,7 +371,7 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                         old_sink.stop();
                     }
                     current_duration = Duration::ZERO;
-                    current_track_gain = 1.0;
+                    track_gain.reset();
                     if let Some(mut state) = lock_state(&shared_state) {
                         state.is_playing = false;
                         state.is_paused = false;
@@ -348,7 +386,7 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                 AudioCommand::SetVolume(value) => {
                     volume = value.clamp(0.0, 1.0);
                     if let Some(ref current_sink) = sink {
-                        current_sink.set_volume(volume * current_track_gain);
+                        current_sink.set_volume(volume * track_gain.value());
                     }
                     if let Some(mut state) = lock_state(&shared_state) {
                         state.volume = volume;
@@ -458,7 +496,9 @@ fn set_error(shared_state: &Arc<Mutex<AudioState>>, message: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioCommand, MAX_TRACK_GAIN, MIN_TRACK_GAIN, queue_command, sanitize_track_gain};
+    use super::{
+        AudioCommand, MAX_TRACK_GAIN, MIN_TRACK_GAIN, TrackGain, queue_command, sanitize_track_gain,
+    };
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::mpsc;
@@ -515,5 +555,25 @@ mod tests {
         assert_eq!(sanitize_track_gain(0.0), MIN_TRACK_GAIN);
         assert_eq!(sanitize_track_gain(100.0), MAX_TRACK_GAIN);
         assert_eq!(sanitize_track_gain(0.5), 0.5);
+    }
+
+    #[test]
+    fn failed_play_does_not_keep_previous_track_gain() {
+        let mut gain = TrackGain::new();
+        assert_eq!(gain.apply(0.5), 0.5);
+
+        // Новый Play сбрасывает коррекцию ещё до открытия файла.
+        gain.reset();
+
+        // Файл не открылся — `apply` не вызывался, gain остаётся нейтральным.
+        assert_eq!(gain.value(), 1.0);
+    }
+
+    #[test]
+    fn stop_resets_track_gain() {
+        let mut gain = TrackGain::new();
+        gain.apply(2.0);
+        gain.reset();
+        assert_eq!(gain.value(), 1.0);
     }
 }
