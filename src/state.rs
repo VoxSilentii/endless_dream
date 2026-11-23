@@ -27,14 +27,53 @@ use std::path::{Path, PathBuf};
 
 use crate::library::{self, Track};
 
+/// Имя плейлиста, созданного миграцией старого `state.json`.
+pub const DEFAULT_PLAYLIST_NAME: &str = "Мой плейлист";
+
+/// Плейлист в том виде, в каком он хранится на диске и в памяти плеера.
+///
+/// Теги и длительность не сохраняются: файл на диске мог измениться, поэтому
+/// треки восстанавливаются через `restore_tracks`. Пути недоступных файлов
+/// остаются здесь же, чтобы не пропасть при сохранении.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Playlist {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub track_paths: Vec<PathBuf>,
+}
+
+impl Playlist {
+    pub fn new(name: impl Into<String>, track_paths: Vec<PathBuf>) -> Self {
+        Self {
+            name: name.into(),
+            track_paths,
+        }
+    }
+
+    /// Пустой плейлист по умолчанию (первый запуск).
+    pub fn empty() -> Self {
+        Self::new(DEFAULT_PLAYLIST_NAME, Vec::new())
+    }
+}
+
 /// Сохраняемое на диск состояние плеера.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct SavedState {
     /// Пути к трекам плейлиста. Остальные поля `Track` (теги, длительность,
     /// обложка) не сохраняются — восстанавливаются заново через
     /// `library::read_track()`, т.к. файл на диске мог измениться.
+    ///
+    /// Оставлено только для чтения старых файлов: новые сохранения пишут
+    /// плейлисты в `playlists`, а это поле остаётся пустым.
     #[serde(default)]
     pub track_paths: Vec<PathBuf>,
+    /// Все плейлисты. Активный материализуется в `tracks` при загрузке.
+    #[serde(default)]
+    pub playlists: Vec<Playlist>,
+    /// Индекс активного плейлиста в `playlists`.
+    #[serde(default)]
+    pub active_playlist: usize,
     #[serde(default)]
     pub tray_enabled: bool,
     #[serde(default = "default_volume")]
@@ -44,6 +83,31 @@ pub struct SavedState {
     /// Последняя папка, открытая в диалоге выбора файлов/папки.
     #[serde(default)]
     pub last_opened_dir: Option<PathBuf>,
+}
+
+impl SavedState {
+    /// Список плейлистов и индекс активного с миграцией старого формата.
+    ///
+    /// Файлы до появления плейлистов хранили один плоский `track_paths` —
+    /// превращаем его в один плейлист. Пустое состояние даёт один пустой
+    /// плейлист, чтобы `active_playlist` всегда указывал на существующий
+    /// элемент, а UI не проверял «а есть ли вообще плейлист».
+    pub fn normalized_playlists(&self) -> (Vec<Playlist>, usize) {
+        if !self.playlists.is_empty() {
+            let active = self.active_playlist.min(self.playlists.len() - 1);
+            return (self.playlists.clone(), active);
+        }
+        if !self.track_paths.is_empty() {
+            return (
+                vec![Playlist::new(
+                    DEFAULT_PLAYLIST_NAME,
+                    self.track_paths.clone(),
+                )],
+                0,
+            );
+        }
+        (vec![Playlist::empty()], 0)
+    }
 }
 
 /// Громкость по умолчанию для новых установок.
@@ -228,7 +292,9 @@ pub fn restore_tracks(paths: &[PathBuf]) -> Vec<Track> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SavedState, load_state_from, replace_file, save_state_to};
+    use super::{
+        DEFAULT_PLAYLIST_NAME, Playlist, SavedState, load_state_from, replace_file, save_state_to,
+    };
     use std::fs;
     use std::path::PathBuf;
 
@@ -264,10 +330,15 @@ mod tests {
 
         let path = dir.join("state.json");
         let state = SavedState {
-            track_paths: vec![
-                PathBuf::from("C:\\music\\one.mp3"),
-                PathBuf::from("C:\\music\\two.flac"),
-            ],
+            track_paths: Vec::new(),
+            playlists: vec![Playlist::new(
+                "Мой плейлист",
+                vec![
+                    PathBuf::from("C:\\music\\one.mp3"),
+                    PathBuf::from("C:\\music\\two.flac"),
+                ],
+            )],
+            active_playlist: 0,
             tray_enabled: true,
             volume: 0.5,
             ui_scale: 1.25,
@@ -279,12 +350,73 @@ mod tests {
         let Some(loaded) = loaded else {
             panic!("state.json не прочитался обратно");
         };
-        assert_eq!(loaded.track_paths, state.track_paths);
+        assert_eq!(loaded.playlists, state.playlists);
+        assert_eq!(loaded.active_playlist, state.active_playlist);
         assert_eq!(loaded.tray_enabled, state.tray_enabled);
         assert_eq!(loaded.volume, state.volume);
         assert_eq!(loaded.ui_scale, state.ui_scale);
         assert_eq!(loaded.last_opened_dir, state.last_opened_dir);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Старый файл без `playlists` превращается в один плейлист, а пути
+    /// сохраняются в прежнем порядке.
+    #[test]
+    fn legacy_track_paths_become_one_playlist() {
+        let state = SavedState {
+            track_paths: vec![PathBuf::from("a.mp3"), PathBuf::from("b.mp3")],
+            playlists: Vec::new(),
+            active_playlist: 3,
+            tray_enabled: false,
+            volume: 0.7,
+            ui_scale: 1.0,
+            last_opened_dir: None,
+        };
+
+        let (playlists, active) = state.normalized_playlists();
+        assert_eq!(active, 0);
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].name, DEFAULT_PLAYLIST_NAME);
+        assert_eq!(
+            playlists[0].track_paths,
+            vec![PathBuf::from("a.mp3"), PathBuf::from("b.mp3")]
+        );
+    }
+
+    /// Индекс активного плейлиста не может выйти за границы списка.
+    #[test]
+    fn active_playlist_index_is_clamped() {
+        let state = SavedState {
+            track_paths: Vec::new(),
+            playlists: vec![Playlist::empty()],
+            active_playlist: 7,
+            tray_enabled: false,
+            volume: 0.7,
+            ui_scale: 1.0,
+            last_opened_dir: None,
+        };
+
+        assert_eq!(state.normalized_playlists().1, 0);
+    }
+
+    /// Совсем пустое состояние даёт один пустой плейлист — UI всегда
+    /// работает с валидным `active_playlist`.
+    #[test]
+    fn empty_state_has_one_empty_playlist() {
+        let state = SavedState {
+            track_paths: Vec::new(),
+            playlists: Vec::new(),
+            active_playlist: 0,
+            tray_enabled: false,
+            volume: 0.7,
+            ui_scale: 1.0,
+            last_opened_dir: None,
+        };
+
+        let (playlists, active) = state.normalized_playlists();
+        assert_eq!(active, 0);
+        assert_eq!(playlists.len(), 1);
+        assert!(playlists[0].track_paths.is_empty());
     }
 }

@@ -4,7 +4,7 @@ use crate::audio::{AudioCommand, AudioController, AudioState};
 use crate::library::{
     self as library, SUPPORTED_AUDIO_EXT, Track, format_duration, scan_directory,
 };
-use crate::state;
+use crate::state::{self, Playlist};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use tray_icon::menu::MenuId;
@@ -68,6 +68,12 @@ pub struct MusicPlayerApp {
     audio: AudioController,
 
     tracks: Vec<Track>,
+
+    /// Все плейлисты. Активный материализован в `tracks`; копия его путей
+    /// в `playlists[active_playlist]` может отставать и обновляется при
+    /// сохранении и смене плейлиста.
+    playlists: Vec<Playlist>,
+    active_playlist: usize,
 
     selected_track: Option<usize>,
     current_track: Option<usize>,
@@ -187,9 +193,18 @@ impl MusicPlayerApp {
         // Список путей прошлой сессии держим до конца восстановления:
         // пока треки не прочитаны, сохранять `tracks` нельзя (см.
         // `finalize_restore` и `save_state_now`).
-        let saved_playlist_paths: Vec<PathBuf> = saved_state
+        //
+        // Загружаем только активный плейлист: остальные остаются набором
+        // путей и читаются при переключении. Это дешевле, чем читать теги
+        // всех плейлистов на старте.
+        let (playlists, active_playlist) = saved_state
             .as_ref()
-            .map(|saved| saved.track_paths.clone())
+            .map(|saved| saved.normalized_playlists())
+            .unwrap_or_else(|| (vec![Playlist::empty()], 0));
+
+        let saved_playlist_paths: Vec<PathBuf> = playlists
+            .get(active_playlist)
+            .map(|playlist| playlist.track_paths.clone())
             .unwrap_or_default();
 
         let restore_receiver = if saved_playlist_paths.is_empty() {
@@ -211,6 +226,9 @@ impl MusicPlayerApp {
             audio: AudioController::new(),
 
             tracks: Vec::new(),
+
+            playlists,
+            active_playlist,
 
             selected_track: None,
             current_track: None,

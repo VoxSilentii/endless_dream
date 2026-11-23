@@ -6,7 +6,7 @@
 
 use super::MusicPlayerApp;
 use crate::library::Track;
-use crate::state::{self, SavedState};
+use crate::state::{self, Playlist, SavedState};
 use std::path::{Path, PathBuf};
 
 /// Настройки, попадающие в state.json вместе с путями плейлиста.
@@ -22,23 +22,44 @@ struct SavedSettings<'a> {
 /// `None`, пока идёт восстановление: `tracks` содержит только часть
 /// плейлиста, и запись урезала бы `track_paths` в state.json. Чистая
 /// функция — инвариант проверяется тестом без `MusicPlayerApp`.
+///
+/// Пути активного плейлиста всегда собираются из живых `tracks` и
+/// `missing_paths`, а не из `playlists[active]`: копия в списке может
+/// отставать, и именно она не должна попасть на диск.
 fn snapshot_for_save(
     restore_in_progress: bool,
     tracks: &[Track],
     missing_paths: &[PathBuf],
+    playlists: &[Playlist],
+    active_playlist: usize,
     settings: SavedSettings<'_>,
 ) -> Option<SavedState> {
     if restore_in_progress {
         return None;
     }
 
-    let mut track_paths: Vec<PathBuf> = tracks.iter().map(|track| track.path.clone()).collect();
+    let mut active_paths: Vec<PathBuf> = tracks.iter().map(|track| track.path.clone()).collect();
     // Недоступные сейчас файлы (отключённый диск, сеть) дописываем в
     // конец: иначе первое же сохранение вычистит их из плейлиста.
-    track_paths.extend(missing_paths.iter().cloned());
+    active_paths.extend(missing_paths.iter().cloned());
+
+    let mut playlists_out = playlists.to_vec();
+    // Защита от рассинхронизации: приложение не должно остаться без
+    // активного плейлиста, но если это случилось — не теряем треки.
+    let active = if playlists_out.is_empty() {
+        playlists_out.push(Playlist::new(state::DEFAULT_PLAYLIST_NAME, Vec::new()));
+        0
+    } else {
+        active_playlist.min(playlists_out.len() - 1)
+    };
+    playlists_out[active].track_paths = active_paths;
 
     Some(SavedState {
-        track_paths,
+        // Старый формат больше не пишем: единственный источник истины —
+        // `playlists`. Поле остаётся только для чтения файлов прошлых версий.
+        track_paths: Vec::new(),
+        playlists: playlists_out,
+        active_playlist: active,
         tray_enabled: settings.tray_enabled,
         volume: settings.volume,
         ui_scale: settings.ui_scale,
@@ -52,9 +73,13 @@ fn state_signature(snapshot: &SavedState) -> u64 {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = DefaultHasher::new();
-    for path in &snapshot.track_paths {
-        path.hash(&mut hasher);
+    for playlist in &snapshot.playlists {
+        playlist.name.hash(&mut hasher);
+        for path in &playlist.track_paths {
+            path.hash(&mut hasher);
+        }
     }
+    snapshot.active_playlist.hash(&mut hasher);
     snapshot.tray_enabled.hash(&mut hasher);
     snapshot.volume.to_bits().hash(&mut hasher);
     snapshot.ui_scale.to_bits().hash(&mut hasher);
@@ -71,6 +96,8 @@ impl MusicPlayerApp {
             self.restore_receiver.is_some(),
             &self.tracks,
             &self.missing_playlist_paths,
+            &self.playlists,
+            self.active_playlist,
             SavedSettings {
                 tray_enabled: self.tray_enabled,
                 volume: self.volume,
@@ -117,6 +144,7 @@ impl MusicPlayerApp {
 mod tests {
     use super::{SavedSettings, snapshot_for_save, state_signature};
     use crate::library::Track;
+    use crate::state::Playlist;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -146,8 +174,9 @@ mod tests {
     fn restore_in_progress_blocks_snapshot() {
         let tracks = vec![track("a.mp3")];
         let missing = vec![PathBuf::from("b.mp3")];
+        let playlists = vec![Playlist::empty()];
 
-        assert!(snapshot_for_save(true, &tracks, &missing, settings()).is_none());
+        assert!(snapshot_for_save(true, &tracks, &missing, &playlists, 0, settings()).is_none());
     }
 
     /// Вне восстановления недоступные файлы сохраняются вместе с текущими.
@@ -155,21 +184,73 @@ mod tests {
     fn snapshot_keeps_restored_and_missing_paths() {
         let tracks = vec![track("a.mp3")];
         let missing = vec![PathBuf::from("b.mp3")];
+        let playlists = vec![Playlist::empty()];
 
-        let snapshot = snapshot_for_save(false, &tracks, &missing, settings())
+        let snapshot = snapshot_for_save(false, &tracks, &missing, &playlists, 0, settings())
             .expect("снимок должен собираться вне восстановления");
         assert_eq!(
-            snapshot.track_paths,
+            snapshot.playlists[0].track_paths,
             vec![PathBuf::from("a.mp3"), PathBuf::from("b.mp3")]
+        );
+        assert!(snapshot.track_paths.is_empty(), "старый формат не пишем");
+    }
+
+    /// Живые треки пишутся только в активный плейлист, остальные не трогаем.
+    #[test]
+    fn snapshot_updates_only_active_playlist() {
+        let tracks = vec![track("a.mp3")];
+        let missing = Vec::new();
+        let playlists = vec![
+            Playlist::new("Первый", vec![PathBuf::from("old.mp3")]),
+            Playlist::new("Второй", vec![PathBuf::from("b.mp3")]),
+        ];
+
+        let snapshot =
+            snapshot_for_save(false, &tracks, &missing, &playlists, 1, settings()).unwrap();
+
+        assert_eq!(
+            snapshot.playlists[0].track_paths,
+            vec![PathBuf::from("old.mp3")]
+        );
+        assert_eq!(
+            snapshot.playlists[1].track_paths,
+            vec![PathBuf::from("a.mp3")]
+        );
+        assert_eq!(snapshot.active_playlist, 1);
+    }
+
+    /// Если список почему-то пуст, треки всё равно попадают в state.json.
+    #[test]
+    fn snapshot_without_playlists_keeps_tracks() {
+        let tracks = vec![track("a.mp3")];
+
+        let snapshot = snapshot_for_save(false, &tracks, &[], &[], 5, settings()).unwrap();
+
+        assert_eq!(snapshot.playlists.len(), 1);
+        assert_eq!(snapshot.active_playlist, 0);
+        assert_eq!(
+            snapshot.playlists[0].track_paths,
+            vec![PathBuf::from("a.mp3")]
         );
     }
 
     #[test]
     fn signature_changes_with_last_opened_dir() {
-        let mut first = snapshot_for_save(false, &[], &[], settings()).unwrap();
-        let mut second = snapshot_for_save(false, &[], &[], settings()).unwrap();
+        let playlists = vec![Playlist::empty()];
+        let mut first = snapshot_for_save(false, &[], &[], &playlists, 0, settings()).unwrap();
+        let mut second = snapshot_for_save(false, &[], &[], &playlists, 0, settings()).unwrap();
         first.last_opened_dir = None;
         second.last_opened_dir = Some(PathBuf::from("/music"));
+
+        assert_ne!(state_signature(&first), state_signature(&second));
+    }
+
+    /// Смена активного плейлиста при одинаковых путях — всё равно изменение.
+    #[test]
+    fn signature_changes_with_active_playlist() {
+        let playlists = vec![Playlist::empty(), Playlist::empty()];
+        let first = snapshot_for_save(false, &[], &[], &playlists, 0, settings()).unwrap();
+        let second = snapshot_for_save(false, &[], &[], &playlists, 1, settings()).unwrap();
 
         assert_ne!(state_signature(&first), state_signature(&second));
     }
