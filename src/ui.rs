@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod covers;
 mod persistence;
 mod playback;
 mod playlists;
@@ -116,6 +117,15 @@ pub struct MusicPlayerApp {
     /// Кэш обложек с ограничением размера (LRU).
     /// Ключ — путь к файлу, значение — текстура (или None) и время последнего доступа.
     cover_textures: HashMap<PathBuf, (Option<egui::TextureHandle>, Instant)>,
+    /// Фоновое чтение и декодирование обложек: UI-поток только грузит
+    /// готовые пиксели в текстуру.
+    cover_loader: covers::CoverLoader,
+    /// Какой плейлист сейчас переименовывается (индекс в `playlists`).
+    renaming_playlist: Option<usize>,
+    /// Черновик имени в окне переименования.
+    rename_buffer: String,
+    /// В первом кадре окна переименования поставить фокус в поле.
+    rename_focus_pending: bool,
     wake_ctx: Arc<Mutex<Option<egui::Context>>>,
     /// Запросы из трея (show, quit), применяются в update() на UI-потоке.
     tray_requests: Arc<Mutex<(bool, bool)>>,
@@ -203,27 +213,7 @@ impl MusicPlayerApp {
             .map(|saved| saved.normalized_playlists())
             .unwrap_or_else(|| (vec![Playlist::empty()], 0));
 
-        let saved_playlist_paths: Vec<PathBuf> = playlists
-            .get(active_playlist)
-            .map(|playlist| playlist.track_paths.clone())
-            .unwrap_or_default();
-
-        let restore_receiver = if saved_playlist_paths.is_empty() {
-            None
-        } else {
-            let (tx, rx) = mpsc::channel();
-            let paths = saved_playlist_paths.clone();
-            thread::spawn(move || {
-                // Отдаём треки по одному: список наполняется сразу, а не
-                // после чтения тегов всей библиотеки.
-                for track in state::restore_tracks(&paths) {
-                    let _ = tx.send(track);
-                }
-            });
-            Some(rx)
-        };
-
-        let app = Self {
+        let mut app = Self {
             audio: AudioController::new(),
 
             tracks: Vec::new(),
@@ -262,6 +252,10 @@ impl MusicPlayerApp {
             error_streak: 0,
 
             cover_textures: HashMap::new(),
+            cover_loader: covers::CoverLoader::new(),
+            renaming_playlist: None,
+            rename_buffer: String::new(),
+            rename_focus_pending: false,
             wake_ctx,
             tray_requests,
 
@@ -279,8 +273,8 @@ impl MusicPlayerApp {
             control_panel_rect: egui::Rect::NOTHING,
             central_rect: egui::Rect::NOTHING,
 
-            restore_receiver,
-            saved_playlist_paths,
+            restore_receiver: None,
+            saved_playlist_paths: Vec::new(),
             missing_playlist_paths: Vec::new(),
             last_periodic_save: Instant::now(),
             last_saved_signature: 0,
@@ -290,6 +284,10 @@ impl MusicPlayerApp {
             icon_applied: false,
             menu_item_ids,
         };
+
+        // Восстанавливаем только активный плейлист и тем же путём, что и
+        // обычное переключение: один механизм вместо двух копий.
+        app.start_restore(app.active_playlist);
 
         // Синхронизируем аудиопоток с сохранённой громкостью, иначе
         // аудио-поток стартует с дефолтным 0.7, а ползунок показывает
@@ -540,7 +538,6 @@ impl MusicPlayerApp {
             return;
         }
 
-        let mut added = 0usize;
         let mut finished = false;
 
         if let Some(receiver) = &self.restore_receiver {
@@ -548,7 +545,6 @@ impl MusicPlayerApp {
                 match receiver.try_recv() {
                     Ok(track) => {
                         self.tracks.push(track);
-                        added += 1;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -564,7 +560,7 @@ impl MusicPlayerApp {
             self.finalize_restore();
             // Сразу фиксируем восстановленный список на диске.
             self.save_state_if_changed();
-            if added > 0 {
+            if !self.tracks.is_empty() {
                 self.status = format!("Загружено треков: {}", self.tracks.len());
             }
         }
@@ -851,9 +847,7 @@ impl MusicPlayerApp {
         // за кадр, даже при больших библиотеках.
         let tracks = &self.tracks;
         let cover_textures = &mut self.cover_textures;
-        const MAX_COVER_DECODES_PER_FRAME: usize = 4;
-        let mut cover_decodes_this_frame: usize = 0;
-        let cover_decodes_this_frame = &mut cover_decodes_this_frame;
+        let cover_loader = &mut self.cover_loader;
         let panel_response = egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -1037,34 +1031,24 @@ impl MusicPlayerApp {
                                             ),
                                             |ui| {
                                                 // Сначала ищем без клонирования пути — на каждом кадре это экономит аллокации.
-                                                let mut cover_handle = cover_textures
+                                                let cover_handle = cover_textures
                                                     .get(&track.path)
                                                     .and_then(|(tex, _)| tex.clone());
 
+                                                // Обложку читает и декодирует фоновый поток:
+                                                // на UI-потоке это подвешивало прокрутку.
                                                 if cover_handle.is_none()
                                                     && !cover_textures.contains_key(&track.path)
-                                                    && *cover_decodes_this_frame
-                                                        < MAX_COVER_DECODES_PER_FRAME
+                                                    && !cover_loader.is_in_flight(&track.path)
                                                 {
-                                                    // Если обложки нет в кэше, грузим её.
-                                                    // Декодируем только 64x64, чтобы не жрать память.
-                                                    let tex = library::read_cover(&track.path)
-                                                        .and_then(|bytes| {
-                                                            decode_pixel_cover(ui.ctx(), &bytes)
-                                                        });
-                                                    cover_textures.insert(
-                                                        track.path.clone(),
-                                                        (tex.clone(), Instant::now()),
-                                                    );
-                                                    cover_handle = tex;
-                                                    *cover_decodes_this_frame += 1;
-                                                } else {
-                                                    // Обновляем время последнего доступа (для LRU).
-                                                    if let Some((_, last_access)) =
-                                                        cover_textures.get_mut(&track.path)
-                                                    {
-                                                        *last_access = Instant::now();
-                                                    }
+                                                    cover_loader.request(&track.path);
+                                                }
+
+                                                // Обновляем время последнего доступа (для LRU).
+                                                if let Some((_, last_access)) =
+                                                    cover_textures.get_mut(&track.path)
+                                                {
+                                                    *last_access = Instant::now();
                                                 }
 
                                                 let cover_size = (32.0 * scale).min(36.0).min(
@@ -1788,6 +1772,7 @@ impl eframe::App for MusicPlayerApp {
         }
         self.update_scan();
         self.update_restore();
+        self.update_covers(&ctx);
 
         if self.last_periodic_save.elapsed() >= Duration::from_secs(30) {
             self.save_state_if_changed();
@@ -1899,30 +1884,6 @@ impl Drop for MusicPlayerApp {
         // сохранения (периодического, при сворачивании в трей или выходе).
         self.save_state_if_changed();
     }
-}
-// ================= Пиксельная обложка =================
-
-const MAX_COVER_BYTES: usize = 8 * 1024 * 1024; // 8 МБ
-
-fn decode_pixel_cover(ctx: &egui::Context, bytes: &[u8]) -> Option<egui::TextureHandle> {
-    if bytes.len() > MAX_COVER_BYTES {
-        eprintln!(
-            "Обложка пропущена: {} байт превышает лимит {MAX_COVER_BYTES}",
-            bytes.len()
-        );
-        return None;
-    }
-
-    let decoded = image::load_from_memory(bytes).ok()?;
-    let rgba = decoded.to_rgba8();
-    let tiny = image::imageops::resize(&rgba, 64, 64, image::imageops::FilterType::Nearest);
-    drop(rgba);
-    drop(decoded);
-
-    let size = [tiny.width() as usize, tiny.height() as usize];
-    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, tiny.as_raw());
-
-    Some(ctx.load_texture("track_cover", color_image, egui::TextureOptions::NEAREST))
 }
 // ================= Кастомные виджеты (Painter) =================
 

@@ -10,11 +10,15 @@
 
 use super::MusicPlayerApp;
 use crate::audio::AudioCommand;
-use crate::state::{self, Playlist};
+use crate::state::{self, Playlist, next_playlist_name};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
+
+/// Подсветка активного плейлиста: тёмно-синий в тон рамкам, а не
+/// стандартный ярко-синий egui.
+const SELECTED_BG: egui::Color32 = egui::Color32::from_rgb(26, 36, 58);
 
 impl MusicPlayerApp {
     /// Пока идёт восстановление или сканирование, менять состав плейлистов
@@ -49,7 +53,7 @@ impl MusicPlayerApp {
     }
 
     /// Запускает фоновое чтение тегов плейлиста `index`.
-    fn start_restore(&mut self, index: usize) {
+    pub(super) fn start_restore(&mut self, index: usize) {
         let paths = self
             .playlists
             .get(index)
@@ -66,9 +70,9 @@ impl MusicPlayerApp {
         thread::spawn(move || {
             // По одному треку: список наполняется сразу, первый кадр не ждёт
             // чтения тегов всей библиотеки.
-            for track in state::restore_tracks(&paths) {
+            state::for_each_restored_track(&paths, |track| {
                 let _ = tx.send(track);
-            }
+            });
         });
         self.restore_receiver = Some(rx);
     }
@@ -118,6 +122,15 @@ impl MusicPlayerApp {
         }
 
         self.stash_active_paths();
+        // Если удаляется плейлист, который сейчас переименовывают, окно
+        // нужно закрыть; если раньше — сдвинуть индекс вместе со списком.
+        if let Some(renaming) = self.renaming_playlist {
+            if renaming == index {
+                self.renaming_playlist = None;
+            } else if renaming > index {
+                self.renaming_playlist = Some(renaming - 1);
+            }
+        }
         self.playlists.remove(index);
 
         if self.playlists.is_empty() {
@@ -145,11 +158,12 @@ impl MusicPlayerApp {
     }
 
     /// Список плейлистов в сайдбаре: клик — переключение, правый клик —
-    /// удаление, кнопка снизу — создание.
+    /// переименование или удаление, кнопка снизу — создание.
     pub(super) fn render_playlist_list(&mut self, ui: &mut egui::Ui, scale: f32) {
         let locked = self.playlists_locked();
         let mut switch_to = None;
         let mut delete_index = None;
+        let mut rename_index = None;
         let mut create = false;
 
         ui.label(
@@ -157,6 +171,11 @@ impl MusicPlayerApp {
                 .size(14.0 * scale)
                 .color(super::MUTED_TEXT),
         );
+
+        // Стандартный синий egui не подходит к палитре плеера.
+        let previous_selection = ui.visuals().selection;
+        ui.visuals_mut().selection.bg_fill = SELECTED_BG;
+        ui.visuals_mut().selection.stroke = egui::Stroke::NONE;
 
         egui::ScrollArea::vertical()
             .id_salt("playlist_list")
@@ -174,18 +193,29 @@ impl MusicPlayerApp {
                         playlist.track_paths.len()
                     };
                     let label = format!("{}  ({count})", playlist.name);
+                    let text_color = if selected {
+                        super::PRIMARY_TEXT
+                    } else {
+                        super::MUTED_TEXT
+                    };
 
                     let response = ui.add_enabled(
                         !locked,
                         egui::Button::selectable(
                             selected,
-                            egui::RichText::new(label).size(15.0 * scale),
+                            egui::RichText::new(label)
+                                .size(15.0 * scale)
+                                .color(text_color),
                         ),
                     );
                     if response.clicked() {
                         switch_to = Some(index);
                     }
                     response.context_menu(|ui| {
+                        if ui.button("Переименовать").clicked() {
+                            rename_index = Some(index);
+                            ui.close();
+                        }
                         if ui.button("Удалить плейлист").clicked() {
                             delete_index = Some(index);
                             ui.close();
@@ -193,6 +223,8 @@ impl MusicPlayerApp {
                     });
                 }
             });
+
+        ui.visuals_mut().selection = previous_selection;
 
         ui.add_space(4.0 * scale);
         if ui
@@ -227,21 +259,93 @@ impl MusicPlayerApp {
         if let Some(index) = delete_index {
             self.delete_playlist(index);
         }
-    }
-}
-
-/// `Плейлист N`, где N — первый свободный номер.
-///
-/// Свободный, а не `len + 1`: после удаления среднего плейлиста номер
-/// занят, и создание подряд не должно давать два одинаковых имени.
-fn next_playlist_name(playlists: &[Playlist]) -> String {
-    let mut number = playlists.len() + 1;
-    loop {
-        let candidate = format!("Плейлист {number}");
-        if !playlists.iter().any(|playlist| playlist.name == candidate) {
-            return candidate;
+        if let Some(index) = rename_index {
+            self.begin_rename(index);
         }
-        number += 1;
+
+        self.render_rename_window(ui.ctx());
+    }
+
+    fn begin_rename(&mut self, index: usize) {
+        let Some(playlist) = self.playlists.get(index) else {
+            return;
+        };
+        self.rename_buffer = playlist.name.clone();
+        self.renaming_playlist = Some(index);
+        self.rename_focus_pending = true;
+    }
+
+    fn commit_rename(&mut self, index: usize) {
+        let name = self.rename_buffer.trim().to_string();
+        if !name.is_empty()
+            && let Some(playlist) = self.playlists.get_mut(index)
+        {
+            playlist.name = name;
+        }
+        self.renaming_playlist = None;
+        self.rename_buffer.clear();
+        self.save_state_if_changed();
+    }
+
+    /// Небольшое окно переименования. Отдельное окно, а не inline-правка:
+    /// список перестраивается каждый кадр, и TextEdit внутри него терял бы
+    /// фокус при появлении/исчезновении соседних строк.
+    fn render_rename_window(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.renaming_playlist else {
+            return;
+        };
+        if index >= self.playlists.len() {
+            self.renaming_playlist = None;
+            return;
+        }
+
+        let scale = self.ui_scale.clamp(0.5, 2.0);
+        let mut commit = false;
+        let mut cancel = false;
+        let mut open = true;
+
+        egui::Window::new("Переименовать плейлист")
+            .id(egui::Id::new("rename_playlist_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .frame(Self::settings_window_frame(scale))
+            .show(ctx, |ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.rename_buffer)
+                        .desired_width(260.0 * scale)
+                        .hint_text("Название плейлиста"),
+                );
+                if self.rename_focus_pending {
+                    response.request_focus();
+                    self.rename_focus_pending = false;
+                }
+                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    commit = true;
+                }
+
+                ui.add_space(8.0 * scale);
+                ui.horizontal(|ui| {
+                    let can_save = !self.rename_buffer.trim().is_empty();
+                    if ui
+                        .add_enabled(can_save, egui::Button::new("Сохранить"))
+                        .clicked()
+                    {
+                        commit = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if commit {
+            self.commit_rename(index);
+        } else if cancel || !open {
+            self.renaming_playlist = None;
+            self.rename_buffer.clear();
+        }
     }
 }
 
@@ -262,20 +366,7 @@ fn active_after_delete(active: usize, index: usize, remaining: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{active_after_delete, next_playlist_name};
-    use crate::state::Playlist;
-
-    #[test]
-    fn playlist_names_skip_taken_numbers() {
-        let playlists = vec![
-            Playlist::new("Мой плейлист", Vec::new()),
-            Playlist::new("Плейлист 3", Vec::new()),
-        ];
-
-        // len + 1 = 3 занят, значит следующий свободный — 4.
-        assert_eq!(next_playlist_name(&playlists), "Плейлист 4");
-        assert_eq!(next_playlist_name(&[]), "Плейлист 1");
-    }
+    use super::active_after_delete;
 
     #[test]
     fn active_index_survives_deleting_another_playlist() {

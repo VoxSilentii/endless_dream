@@ -27,14 +27,22 @@ use std::path::{Path, PathBuf};
 
 use crate::library::{self, Track};
 
-/// Имя плейлиста, созданного миграцией старого `state.json`.
-pub const DEFAULT_PLAYLIST_NAME: &str = "Мой плейлист";
+/// Имя плейлиста по умолчанию (первый запуск и миграция старого файла).
+///
+/// Все автоимена идут по одной схеме «Плейлист N», чтобы первый плейлист
+/// не выделялся из остальных.
+pub const DEFAULT_PLAYLIST_NAME: &str = "Плейлист 1";
+
+/// Имя, которым старые версии называли единственный плейлист. При загрузке
+/// заменяется на «Плейлист N» — иначе главный список выглядел бы иначе,
+/// чем созданные пользователем.
+const LEGACY_DEFAULT_PLAYLIST_NAME: &str = "Мой плейлист";
 
 /// Плейлист в том виде, в каком он хранится на диске и в памяти плеера.
 ///
 /// Теги и длительность не сохраняются: файл на диске мог измениться, поэтому
-/// треки восстанавливаются через `restore_tracks`. Пути недоступных файлов
-/// остаются здесь же, чтобы не пропасть при сохранении.
+/// треки восстанавливаются через `for_each_restored_track`. Пути недоступных
+/// файлов остаются здесь же, чтобы не пропасть при сохранении.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Playlist {
     #[serde(default)]
@@ -93,20 +101,52 @@ impl SavedState {
     /// плейлист, чтобы `active_playlist` всегда указывал на существующий
     /// элемент, а UI не проверял «а есть ли вообще плейлист».
     pub fn normalized_playlists(&self) -> (Vec<Playlist>, usize) {
-        if !self.playlists.is_empty() {
+        let (mut playlists, active) = if !self.playlists.is_empty() {
             let active = self.active_playlist.min(self.playlists.len() - 1);
-            return (self.playlists.clone(), active);
-        }
-        if !self.track_paths.is_empty() {
-            return (
+            (self.playlists.clone(), active)
+        } else if !self.track_paths.is_empty() {
+            (
                 vec![Playlist::new(
                     DEFAULT_PLAYLIST_NAME,
                     self.track_paths.clone(),
                 )],
                 0,
-            );
+            )
+        } else {
+            (vec![Playlist::empty()], 0)
+        };
+
+        normalize_playlist_names(&mut playlists);
+        (playlists, active)
+    }
+}
+
+/// `Плейлист N` — первый свободный номер, не занятый другим плейлистом.
+pub fn next_playlist_name(playlists: &[Playlist]) -> String {
+    first_free_playlist_name(playlists, usize::MAX)
+}
+
+/// Переименовывает историческое «Мой плейлист» в «Плейлист N».
+fn normalize_playlist_names(playlists: &mut [Playlist]) {
+    for index in 0..playlists.len() {
+        if playlists[index].name == LEGACY_DEFAULT_PLAYLIST_NAME {
+            playlists[index].name = first_free_playlist_name(playlists, index);
         }
-        (vec![Playlist::empty()], 0)
+    }
+}
+
+fn first_free_playlist_name(playlists: &[Playlist], skip: usize) -> String {
+    let mut number = 1;
+    loop {
+        let candidate = format!("Плейлист {number}");
+        let taken = playlists
+            .iter()
+            .enumerate()
+            .any(|(index, playlist)| index != skip && playlist.name == candidate);
+        if !taken {
+            return candidate;
+        }
+        number += 1;
     }
 }
 
@@ -278,22 +318,28 @@ fn replace_file(temp: &Path, target: &Path) -> Result<(), String> {
         .map_err(|error| format!("не удалось заменить файл '{}': {error}", target.display()))
 }
 
-/// Восстанавливает треки по сохранённым путям.
+/// Восстанавливает треки по сохранённым путям, отдавая их по одному.
 ///
 /// Путь, который не читается (файл удалён, флешка отключена, формат не
 /// распознан) — молча пропускается. Порядок сохраняется как при
 /// сохранении (без пересортировки, в отличие от `scan_directory`).
-pub fn restore_tracks(paths: &[PathBuf]) -> Vec<Track> {
-    paths
-        .iter()
-        .filter_map(|path| library::read_track(path).ok())
-        .collect()
+///
+/// Именно `FnMut(Track)`, а не `Vec<Track>`: вызывающий кладёт треки в
+/// канал по мере чтения, и список в UI наполняется постепенно, а не одним
+/// кадром после чтения тегов всей библиотеки.
+pub fn for_each_restored_track(paths: &[PathBuf], mut on_track: impl FnMut(Track)) {
+    for path in paths {
+        if let Ok(track) = library::read_track(path) {
+            on_track(track);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_PLAYLIST_NAME, Playlist, SavedState, load_state_from, replace_file, save_state_to,
+        DEFAULT_PLAYLIST_NAME, LEGACY_DEFAULT_PLAYLIST_NAME, Playlist, SavedState, load_state_from,
+        next_playlist_name, replace_file, save_state_to,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -418,5 +464,39 @@ mod tests {
         assert_eq!(active, 0);
         assert_eq!(playlists.len(), 1);
         assert!(playlists[0].track_paths.is_empty());
+        assert_eq!(playlists[0].name, DEFAULT_PLAYLIST_NAME);
+    }
+
+    /// Старое имя «Мой плейлист» больше не используется: при загрузке оно
+    /// приводится к общей схеме «Плейлист N».
+    #[test]
+    fn legacy_playlist_name_is_normalized() {
+        let state = SavedState {
+            track_paths: Vec::new(),
+            playlists: vec![
+                Playlist::new(LEGACY_DEFAULT_PLAYLIST_NAME, Vec::new()),
+                Playlist::new("Плейлист 2", Vec::new()),
+            ],
+            active_playlist: 0,
+            tray_enabled: false,
+            volume: 0.7,
+            ui_scale: 1.0,
+            last_opened_dir: None,
+        };
+
+        let (playlists, _) = state.normalized_playlists();
+        assert_eq!(playlists[0].name, "Плейлист 1");
+        assert_eq!(playlists[1].name, "Плейлист 2");
+    }
+
+    #[test]
+    fn next_playlist_name_fills_first_free_number() {
+        let playlists = vec![
+            Playlist::new("Плейлист 1", Vec::new()),
+            Playlist::new("Плейлист 3", Vec::new()),
+        ];
+
+        assert_eq!(next_playlist_name(&playlists), "Плейлист 2");
+        assert_eq!(next_playlist_name(&[]), "Плейлист 1");
     }
 }
