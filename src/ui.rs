@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 mod persistence;
 mod playback;
+mod playlists;
 
 // ---------- Космическая палитра ----------
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(0, 150, 255);
@@ -564,10 +565,7 @@ impl MusicPlayerApp {
             // Сразу фиксируем восстановленный список на диске.
             self.save_state_if_changed();
             if added > 0 {
-                self.status = format!(
-                    "Восстановлено треков из прошлой сессии: {}",
-                    self.tracks.len()
-                );
+                self.status = format!("Загружено треков: {}", self.tracks.len());
             }
         }
     }
@@ -650,6 +648,7 @@ impl MusicPlayerApp {
                 }
 
                 ui.add_space(12.0 * scale);
+                self.render_playlist_list(ui, scale);
                 ui.add_space(8.0 * scale);
 
                 if self.is_scanning {
