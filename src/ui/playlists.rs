@@ -267,6 +267,9 @@ impl MusicPlayerApp {
     }
 
     fn begin_rename(&mut self, index: usize) {
+        if self.playlists_locked() {
+            return;
+        }
         let Some(playlist) = self.playlists.get(index) else {
             return;
         };
