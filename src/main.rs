@@ -13,16 +13,12 @@ mod windows_icon;
 #[cfg(target_os = "windows")]
 pub(crate) use windows_icon::apply_window_icon;
 
-#[cfg(target_os = "linux")]
-pub(crate) type TrayHandle = std::thread::JoinHandle<()>;
-#[cfg(not(target_os = "linux"))]
-pub(crate) type TrayHandle = tray_icon::TrayIcon;
-
 use eframe::egui;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuId, MenuItem},
+    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
 };
 use ui::MusicPlayerApp;
 
@@ -30,6 +26,151 @@ use ui::MusicPlayerApp;
 // из любой папки, без assets/ рядом с exe.
 const TRAY_ICON_BYTES: &[u8] = include_bytes!("../assets/tray_icon.png");
 const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/icon.png");
+
+/// Сколько ждать второго клика, если платформа не сообщает двойной клик
+/// отдельным событием. На Windows берём системную настройку.
+const FALLBACK_DOUBLE_CLICK_MS: u64 = 400;
+
+/// Действие, которое системный поток трея передаёт UI-потоку.
+///
+/// Обработчики трея живут в потоках ОС и не имеют права трогать
+/// `AudioController`/`Sink` напрямую. Они только кладут команду в очередь,
+/// а UI-поток на своём тике выполняет её существующими методами.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TrayRequest {
+    /// Развернуть главное окно.
+    Show,
+    /// Выйти из приложения.
+    Quit,
+    /// Play/Pause тем же путём, что кнопка в панели управления.
+    PlayPause,
+    Next,
+    Prev,
+    /// Показать компактную панель рядом с иконкой трея.
+    /// Координаты — физические пиксели из события клика.
+    ShowPanel {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+}
+
+pub(crate) type TrayRequests = Arc<Mutex<Vec<TrayRequest>>>;
+
+/// ID пунктов меню трея: обработчик событий создаётся раньше, чем трей.
+#[derive(Clone)]
+pub(crate) struct TrayMenuIds {
+    show: MenuId,
+    quit: MenuId,
+    play_pause: MenuId,
+    next: MenuId,
+    prev: MenuId,
+}
+
+/// Иконка трея и точечные хэндлы для обновления текста/подсказки.
+///
+/// Меню не пересобирается: `MenuItem` — дешёвый Rc-хэндл, его текст можно
+/// менять на месте, а `set_tooltip` обновляет только NOTIFYICONDATA.
+/// На Linux (GTK-поток) таких хэндлов нет — там фоновое обновление
+/// текста недоступно, но иконка создаётся в отдельном потоке.
+pub(crate) struct Tray {
+    #[cfg(target_os = "linux")]
+    _thread: std::thread::JoinHandle<()>,
+    #[cfg(not(target_os = "linux"))]
+    icon: tray_icon::TrayIcon,
+    #[cfg(not(target_os = "linux"))]
+    play_pause_item: MenuItem,
+    last_play_pause_text: String,
+    last_tooltip: String,
+}
+
+pub(crate) type TrayHandle = Tray;
+
+impl Tray {
+    #[cfg(target_os = "linux")]
+    fn from_thread(thread: std::thread::JoinHandle<()>) -> Self {
+        Self {
+            _thread: thread,
+            last_play_pause_text: "Play".to_owned(),
+            last_tooltip: "Endless Dream".to_owned(),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn new(icon: tray_icon::TrayIcon, play_pause_item: MenuItem) -> Self {
+        Self {
+            icon,
+            play_pause_item,
+            last_play_pause_text: "Play".to_owned(),
+            last_tooltip: "Endless Dream".to_owned(),
+        }
+    }
+
+    /// Обновляет текст пункта Play/Pause и подсказку иконки.
+    ///
+    /// Сравниваем с прошлым значением: `set_text`/`set_tooltip` — syscall'ы,
+    /// дёргать их каждый кадр ради неизменившейся строки незачем.
+    pub(crate) fn update_status(&mut self, play_pause_text: &str, tooltip: &str) {
+        let text_changed = self.last_play_pause_text != play_pause_text;
+        let tooltip_changed = self.last_tooltip != tooltip;
+        if !text_changed && !tooltip_changed {
+            return;
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            if text_changed {
+                self.play_pause_item.set_text(play_pause_text);
+            }
+            if tooltip_changed && let Err(error) = self.icon.set_tooltip(Some(tooltip)) {
+                eprintln!("Не удалось обновить подсказку трея: {error}");
+            }
+        }
+
+        self.last_play_pause_text = play_pause_text.to_owned();
+        self.last_tooltip = tooltip.to_owned();
+    }
+}
+
+/// Кладёт команду в очередь UI-потока и будит egui.
+fn enqueue_tray_request(
+    requests: &TrayRequests,
+    wake_ctx: &Arc<Mutex<Option<egui::Context>>>,
+    request: TrayRequest,
+) {
+    if let Some(mut queue) = lock_or_log!(requests, "запросы трея") {
+        queue.push(request);
+    }
+    if let Some(ctx) = get_wake_ctx(wake_ctx) {
+        ctx.request_repaint();
+    }
+}
+
+fn double_click_interval() -> Duration {
+    #[cfg(target_os = "windows")]
+    {
+        // Системная настройка «скорость двойного клика» из панели управления.
+        let millis =
+            unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64;
+        if millis > 0 {
+            return Duration::from_millis(millis);
+        }
+    }
+    Duration::from_millis(FALLBACK_DOUBLE_CLICK_MS)
+}
+
+/// Состояние распознавания одиночного/двойного клика по иконке.
+struct TrayClickState {
+    /// Растёт при каждом клике: фоновый таймер одиночного клика сверяет
+    /// поколение и не срабатывает, если за это время пришёл второй клик.
+    generation: u64,
+    /// Время первого клика из текущей пары.
+    last_click: Option<Instant>,
+    /// После распознанного двойного клика игнорируем «хвостовой» Click,
+    /// который Windows присылает после нативного DoubleClick.
+    suppress_until: Option<Instant>,
+}
 
 /// Возвращает сохранённый egui::Context.
 fn get_wake_ctx(wake_ctx: &Arc<Mutex<Option<egui::Context>>>) -> Option<egui::Context> {
@@ -72,17 +213,36 @@ fn load_window_icon(bytes: &[u8]) -> Option<egui::IconData> {
 }
 
 /// Создаёт меню и сам TrayIcon. Вызывается в подходящем для платформы потоке.
-fn build_tray(icon: Icon) -> Result<(tray_icon::TrayIcon, MenuId, MenuId), String> {
+fn build_tray(icon: Icon) -> Result<(tray_icon::TrayIcon, TrayMenuIds, MenuItem), String> {
     let show_item = MenuItem::new("Показать", true, None);
+    let play_pause_item = MenuItem::new("Play", true, None);
+    let next_item = MenuItem::new("Next", true, None);
+    let prev_item = MenuItem::new("Prev", true, None);
     let quit_item = MenuItem::new("Выход", true, None);
 
-    let show_item_id = show_item.id().clone();
-    let quit_item_id = quit_item.id().clone();
+    let ids = TrayMenuIds {
+        show: show_item.id().clone(),
+        quit: quit_item.id().clone(),
+        play_pause: play_pause_item.id().clone(),
+        next: next_item.id().clone(),
+        prev: prev_item.id().clone(),
+    };
+    // Дешёвый Rc-хэндл: через него UI-поток меняет текст «Play»/«Pause».
+    let play_pause_handle = play_pause_item.clone();
 
     let menu = Menu::new();
-
     menu.append(&show_item)
         .map_err(|error| format!("не удалось добавить пункт меню «Показать»: {error}"))?;
+    menu.append(&PredefinedMenuItem::separator())
+        .map_err(|error| format!("не удалось добавить разделитель меню: {error}"))?;
+    menu.append(&play_pause_item)
+        .map_err(|error| format!("не удалось добавить пункт меню «Play/Pause»: {error}"))?;
+    menu.append(&next_item)
+        .map_err(|error| format!("не удалось добавить пункт меню «Next»: {error}"))?;
+    menu.append(&prev_item)
+        .map_err(|error| format!("не удалось добавить пункт меню «Prev»: {error}"))?;
+    menu.append(&PredefinedMenuItem::separator())
+        .map_err(|error| format!("не удалось добавить разделитель меню: {error}"))?;
     menu.append(&quit_item)
         .map_err(|error| format!("не удалось добавить пункт меню «Выход»: {error}"))?;
 
@@ -103,12 +263,12 @@ fn build_tray(icon: Icon) -> Result<(tray_icon::TrayIcon, MenuId, MenuId), Strin
         )
     })?;
 
-    Ok((tray, show_item_id, quit_item_id))
+    Ok((tray, ids, play_pause_handle))
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn create_tray() -> (Option<TrayHandle>, Option<MenuId>, Option<MenuId>) {
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<(MenuId, MenuId), String>>(1);
+pub(crate) fn create_tray() -> (Option<Tray>, Option<TrayMenuIds>) {
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<TrayMenuIds, String>>(1);
 
     let tray_thread = match std::thread::Builder::new()
         .name("rust-player-tray-gtk".to_owned())
@@ -125,8 +285,8 @@ pub(crate) fn create_tray() -> (Option<TrayHandle>, Option<MenuId>, Option<MenuI
             };
 
             match tray_result {
-                Ok((tray, show_item_id, quit_item_id)) => {
-                    if sender.send(Ok((show_item_id, quit_item_id))).is_ok() {
+                Ok((tray, ids, _play_pause_item)) => {
+                    if sender.send(Ok(ids)).is_ok() {
                         // Иконка остаётся живой, пока работает GTK main loop.
                         gtk::main();
                     }
@@ -141,24 +301,22 @@ pub(crate) fn create_tray() -> (Option<TrayHandle>, Option<MenuId>, Option<MenuI
         Ok(handle) => handle,
         Err(error) => {
             eprintln!("Не удалось запустить GTK-поток трея: {error}");
-            return (None, None, None);
+            return (None, None);
         }
     };
 
     match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(Ok((show_item_id, quit_item_id))) => {
-            (Some(tray_thread), Some(show_item_id), Some(quit_item_id))
-        }
-        Ok(Err(_)) => (None, None, None),
+        Ok(Ok(ids)) => (Some(Tray::from_thread(tray_thread)), Some(ids)),
+        Ok(Err(_)) => (None, None),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             // GTK мог зависнуть на gtk::init() (нет $DISPLAY, проблемы Wayland).
             // Не блокируем запуск плеера навсегда — стартуем без трея.
             eprintln!("GTK-поток трея не ответил за 5 секунд — запускаемся без трея");
-            (None, None, None)
+            (None, None)
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             eprintln!("GTK-поток трея завершился до инициализации");
-            (None, None, None)
+            (None, None)
         }
     }
 }
@@ -166,20 +324,18 @@ pub(crate) fn create_tray() -> (Option<TrayHandle>, Option<MenuId>, Option<MenuI
 // На Windows/macOS иконка создаётся из AppCreator: это тот же поток, в котором
 // работает eframe. На macOS так гарантируется, что NSApp уже инициализирован.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn create_tray() -> (Option<TrayHandle>, Option<MenuId>, Option<MenuId>) {
+pub(crate) fn create_tray() -> (Option<Tray>, Option<TrayMenuIds>) {
     let Some(icon) = load_tray_icon(TRAY_ICON_BYTES) else {
-        return (None, None, None);
+        return (None, None);
     };
 
     match build_tray(icon) {
-        Ok((tray, show_item_id, quit_item_id)) => {
-            (Some(tray), Some(show_item_id), Some(quit_item_id))
-        }
+        Ok((icon, ids, play_pause_item)) => (Some(Tray::new(icon, play_pause_item)), Some(ids)),
         Err(error) => {
             // Трей не критичен для работы плеера: сообщение увидит UI,
             // а здесь оставляем след для запуска из терминала.
             eprintln!("{error}");
-            (None, None, None)
+            (None, None)
         }
     }
 }
@@ -353,7 +509,7 @@ fn signal_existing_instance_to_show() {
 /// обход него через прямой ShowWindow из чужого процесса.
 #[cfg(target_os = "windows")]
 fn spawn_show_signal_listener(
-    tray_requests: Arc<Mutex<(bool, bool)>>,
+    tray_requests: TrayRequests,
     wake_ctx: Arc<Mutex<Option<egui::Context>>>,
 ) {
     use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
@@ -378,12 +534,7 @@ fn spawn_show_signal_listener(
             if unsafe { WaitForSingleObject(handle as _, INFINITE) } != 0 {
                 break;
             }
-            if let Some(mut req) = lock_or_log!(tray_requests, "запросы трея") {
-                req.0 = true;
-            }
-            if let Some(ctx) = get_wake_ctx(&wake_ctx) {
-                ctx.request_repaint();
-            }
+            enqueue_tray_request(&tray_requests, &wake_ctx, TrayRequest::Show);
         }
     });
 }
@@ -412,8 +563,9 @@ fn main() -> eframe::Result<()> {
     };
 
     let wake_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
-    // (show, quit) — запросы из трея, применяются на UI-потоке в update().
-    let tray_requests: Arc<Mutex<(bool, bool)>> = Arc::new(Mutex::new((false, false)));
+    // Запросы из трея (меню и клики по иконке) копятся здесь и применяются
+    // на UI-потоке в update(). Системные обработчики аудио не трогают.
+    let tray_requests: TrayRequests = Arc::new(Mutex::new(Vec::new()));
 
     // Слушаем сигнал от второго запуска exe (см. signal_existing_instance_to_show)
     // и показываем окно тем же путём, что и клик по трею — через tray_requests,
@@ -422,7 +574,7 @@ fn main() -> eframe::Result<()> {
     spawn_show_signal_listener(Arc::clone(&tray_requests), Arc::clone(&wake_ctx));
 
     // ID пунктов меню нужны обработчику, который регистрируется до run_native.
-    let menu_item_ids: Arc<Mutex<Option<(MenuId, MenuId)>>> = Arc::new(Mutex::new(None));
+    let menu_item_ids: Arc<Mutex<Option<TrayMenuIds>>> = Arc::new(Mutex::new(None));
 
     // На Linux GTK должен иметь собственный event loop ещё до запуска eframe.
     #[cfg(target_os = "linux")]
@@ -430,9 +582,9 @@ fn main() -> eframe::Result<()> {
 
     // На Linux ID меню уже доступны после создания трея.
     #[cfg(target_os = "linux")]
-    if let (Some(show_id), Some(quit_id)) = (tray_setup.1.as_ref(), tray_setup.2.as_ref()) {
-        if let Some(mut ids) = lock_or_log!(menu_item_ids, "ID меню трея") {
-            *ids = Some((show_id.clone(), quit_id.clone()));
+    if let Some(ids) = tray_setup.1.clone() {
+        if let Some(mut slot) = lock_or_log!(menu_item_ids, "ID меню трея") {
+            *slot = Some(ids);
         }
     }
     // Обработчик пунктов контекстного меню.
@@ -441,49 +593,137 @@ fn main() -> eframe::Result<()> {
     let menu_requests = Arc::clone(&tray_requests);
 
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-        eprintln!("MenuEvent: {:?}", event);
-        let action = lock_or_log!(menu_ids_for_handler, "ID меню трея").and_then(|ids| {
-            let (show_id, quit_id) = ids.as_ref()?;
-            if &event.id == show_id {
-                Some(false)
-            } else if &event.id == quit_id {
-                Some(true)
+        let request = lock_or_log!(menu_ids_for_handler, "ID меню трея").and_then(|ids| {
+            let ids = ids.as_ref()?;
+            if event.id == ids.show {
+                Some(TrayRequest::Show)
+            } else if event.id == ids.quit {
+                Some(TrayRequest::Quit)
+            } else if event.id == ids.play_pause {
+                Some(TrayRequest::PlayPause)
+            } else if event.id == ids.next {
+                Some(TrayRequest::Next)
+            } else if event.id == ids.prev {
+                Some(TrayRequest::Prev)
             } else {
                 None
             }
         });
 
-        if let Some(should_quit) = action {
-            if let Some(mut req) = lock_or_log!(menu_requests, "запросы трея") {
-                if should_quit {
-                    req.1 = true;
-                } else {
-                    req.0 = true;
-                }
-            }
-            if let Some(ctx) = get_wake_ctx(&menu_wake_ctx) {
-                ctx.request_repaint();
-            }
+        if let Some(request) = request {
+            enqueue_tray_request(&menu_requests, &menu_wake_ctx, request);
         }
     }));
 
-    // Левый клик по иконке трея восстанавливает окно.
+    // Клик по иконке: одиночный — панель управления, двойной — главное окно.
+    //
+    // tray-icon 0.19 присылает нативное DoubleClick только на Windows.
+    // На остальных платформах пара кликов распознаётся таймером. На Windows
+    // таймер тоже нужен для ПЕРВОГО клика: иначе панель успевала бы
+    // показаться до прихода DoubleClick и мигала бы перед окном. Нативное
+    // событие при этом используется и сразу отменяет отложенный одиночный
+    // клик.
     let tray_wake_ctx = Arc::clone(&wake_ctx);
     let tray_wake_requests = Arc::clone(&tray_requests);
+    let tray_click_state = Arc::new(Mutex::new(TrayClickState {
+        generation: 0,
+        last_click: None,
+        suppress_until: None,
+    }));
 
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-        if let TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        } = event
-        {
-            if let Some(mut req) = lock_or_log!(tray_wake_requests, "запросы трея") {
-                req.0 = true;
+        match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                rect,
+                ..
+            } => {
+                let now = Instant::now();
+                let interval = double_click_interval();
+
+                let mut single_click = None;
+                let mut double_click = false;
+                {
+                    let Some(mut state) = lock_or_log!(tray_click_state, "клики трея")
+                    else {
+                        return;
+                    };
+
+                    // «Хвост» нативного DoubleClick: второй Click уже не
+                    // должен запускать новый одиночный таймер.
+                    if state.suppress_until.is_some_and(|until| now < until) {
+                        return;
+                    }
+
+                    let is_double = state
+                        .last_click
+                        .is_some_and(|last| now.saturating_duration_since(last) <= interval);
+
+                    if is_double {
+                        state.last_click = None;
+                        state.generation += 1;
+                        state.suppress_until = Some(now + interval);
+                        double_click = true;
+                    } else {
+                        state.last_click = Some(now);
+                        state.generation += 1;
+                        single_click = Some((state.generation, now, rect));
+                    }
+                }
+
+                if double_click {
+                    enqueue_tray_request(&tray_wake_requests, &tray_wake_ctx, TrayRequest::Show);
+                    return;
+                }
+
+                if let Some((generation, click_time, rect)) = single_click {
+                    let requests = Arc::clone(&tray_wake_requests);
+                    let wake_ctx = Arc::clone(&tray_wake_ctx);
+                    let state = Arc::clone(&tray_click_state);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(interval + Duration::from_millis(10));
+
+                        // Пока спали, мог прийти второй клик: он увеличил
+                        // поколение и/или сбросил last_click. Тогда это
+                        // двойной клик, и панель показывать нельзя.
+                        let still_pending =
+                            lock_or_log!(state, "клики трея").is_some_and(|mut s| {
+                                if s.generation == generation && s.last_click == Some(click_time) {
+                                    s.last_click = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+
+                        if still_pending {
+                            enqueue_tray_request(
+                                &requests,
+                                &wake_ctx,
+                                TrayRequest::ShowPanel {
+                                    x: rect.position.x,
+                                    y: rect.position.y,
+                                    width: rect.size.width as f64,
+                                    height: rect.size.height as f64,
+                                },
+                            );
+                        }
+                    });
+                }
             }
-            if let Some(ctx) = get_wake_ctx(&tray_wake_ctx) {
-                ctx.request_repaint();
+            TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                if let Some(mut state) = lock_or_log!(tray_click_state, "клики трея") {
+                    state.generation += 1;
+                    state.last_click = None;
+                    state.suppress_until = Some(Instant::now() + double_click_interval());
+                }
+                enqueue_tray_request(&tray_wake_requests, &tray_wake_ctx, TrayRequest::Show);
             }
+            _ => {}
         }
     }));
 
@@ -583,16 +823,16 @@ fn main() -> eframe::Result<()> {
             cc.egui_ctx.request_repaint();
 
             #[cfg(target_os = "linux")]
-            let (tray, _, _) = tray_setup;
+            let (tray, _) = tray_setup;
             #[cfg(not(target_os = "linux"))]
-            let (tray, show_item_id, quit_item_id) = create_tray();
+            let (tray, menu_ids) = create_tray();
 
             // На Windows/macOS трей создаётся здесь, поэтому ID сохраняются здесь же.
             #[cfg(not(target_os = "linux"))]
-            if let (Some(show_id), Some(quit_id)) = (show_item_id.as_ref(), quit_item_id.as_ref()) {
-                if let Some(mut ids) = lock_or_log!(menu_item_ids, "ID меню трея") {
-                    *ids = Some((show_id.clone(), quit_id.clone()));
-                }
+            if let Some(ids) = menu_ids
+                && let Some(mut slot) = lock_or_log!(menu_item_ids, "ID меню трея")
+            {
+                *slot = Some(ids);
             }
 
             // eframe 0.34: AppCreator возвращает Result<Box<dyn App>

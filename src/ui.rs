@@ -5,9 +5,9 @@ use crate::library::{
     self as library, SUPPORTED_AUDIO_EXT, Track, format_duration, scan_directory,
 };
 use crate::state::{self, Playlist};
+use crate::{TrayMenuIds, TrayRequest, TrayRequests};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
-use tray_icon::menu::MenuId;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ mod covers;
 mod persistence;
 mod playback;
 mod playlists;
+mod tray_panel;
 
 // ---------- Космическая палитра ----------
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(0, 150, 255);
@@ -127,8 +128,15 @@ pub struct MusicPlayerApp {
     /// В первом кадре окна переименования поставить фокус в поле.
     rename_focus_pending: bool,
     wake_ctx: Arc<Mutex<Option<egui::Context>>>,
-    /// Запросы из трея (show, quit), применяются в update() на UI-потоке.
-    tray_requests: Arc<Mutex<(bool, bool)>>,
+    /// Запросы из трея (меню и клики по иконке), применяются в update() на UI-потоке.
+    tray_requests: TrayRequests,
+    /// Показана ли компактная панель управления из трея.
+    show_tray_panel: bool,
+    /// Куда поставить панель (логические точки egui).
+    tray_panel_pos: egui::Pos2,
+    /// Панель уже получала фокус. Нужно, чтобы не закрыть её в первом кадре,
+    /// когда winit ещё не успел отдать фокус.
+    tray_panel_was_focused: bool,
 
     /// Включено ли сворачивание в трей по крестику (настраивается пользователем).
     tray_enabled: bool,
@@ -185,16 +193,16 @@ pub struct MusicPlayerApp {
     icon_applied: bool,
     /// ID пунктов меню трея. Нужны обработчику меню в main.rs; заполняются
     /// при создании трея (при старте или на лету при включении галочки).
-    menu_item_ids: Arc<Mutex<Option<(MenuId, MenuId)>>>,
+    menu_item_ids: Arc<Mutex<Option<TrayMenuIds>>>,
 }
 
 impl MusicPlayerApp {
     pub fn new(
         tray: Option<TrayHandle>,
-        tray_requests: Arc<Mutex<(bool, bool)>>,
+        tray_requests: TrayRequests,
         wake_ctx: Arc<Mutex<Option<egui::Context>>>,
         window_icon: Option<egui::IconData>,
-        menu_item_ids: Arc<Mutex<Option<(MenuId, MenuId)>>>,
+        menu_item_ids: Arc<Mutex<Option<TrayMenuIds>>>,
     ) -> Self {
         // Быстрая синхронная загрузка (крошечный JSON) — а вот сами треки
         // восстанавливаем асинхронно ниже: read_track() читает теги КАЖДОГО
@@ -258,6 +266,9 @@ impl MusicPlayerApp {
             rename_focus_pending: false,
             wake_ctx,
             tray_requests,
+            show_tray_panel: false,
+            tray_panel_pos: egui::Pos2::ZERO,
+            tray_panel_was_focused: false,
 
             tray_enabled: saved_state
                 .as_ref()
@@ -684,11 +695,11 @@ impl MusicPlayerApp {
             return true;
         }
 
-        let (tray, show_item_id, quit_item_id) = crate::create_tray();
-        if let (Some(show_id), Some(quit_id)) = (show_item_id, quit_item_id)
-            && let Some(mut ids) = lock_or_log!(self.menu_item_ids, "ID меню трея")
+        let (tray, menu_ids) = crate::create_tray();
+        if let Some(ids) = menu_ids
+            && let Some(mut slot) = lock_or_log!(self.menu_item_ids, "ID меню трея")
         {
-            *ids = Some((show_id, quit_id));
+            *slot = Some(ids);
         }
         self.tray = tray;
         self.tray.is_some()
@@ -1484,17 +1495,8 @@ impl MusicPlayerApp {
                                 48.0 * layout_scale,
                             ) {
                                 // Ручное действие пользователя — начинаем счёт
-                                // ошибок заново.
-                                self.error_streak = 0;
-                                if audio_state.is_playing {
-                                    self.audio.send(AudioCommand::Pause);
-                                } else if audio_state.is_paused {
-                                    self.audio.send(AudioCommand::Resume);
-                                } else if let Some(index) = self.selected_track {
-                                    self.play_track(index);
-                                } else if !self.tracks.is_empty() {
-                                    self.play_track(0);
-                                }
+                                // ошибок заново (внутри play_pause).
+                                self.play_pause(&audio_state);
                             }
 
                             center.add_space(4.0 * layout_scale);
@@ -1573,16 +1575,7 @@ impl MusicPlayerApp {
         // Space: play/pause. Повтор игнорируем — иначе удержание клавиши
         // будет многократно переключать воспроизведение.
         if consume_key(ctx, egui::Modifiers::NONE, egui::Key::Space, false) {
-            self.error_streak = 0;
-            if audio_state.is_playing {
-                self.audio.send(AudioCommand::Pause);
-            } else if audio_state.is_paused {
-                self.audio.send(AudioCommand::Resume);
-            } else if let Some(index) = self.selected_track {
-                self.play_track(index);
-            } else if !self.tracks.is_empty() {
-                self.play_track(0);
-            }
+            self.play_pause(audio_state);
         }
 
         // Ctrl+←/→: предыдущий/следующий трек. Повтор разрешён: удержание
@@ -1710,13 +1703,34 @@ impl eframe::App for MusicPlayerApp {
             *wake_ctx = Some(ctx.clone());
         }
 
-        let (want_show, want_quit) = lock_or_log!(self.tray_requests, "запросы трея")
-            .map(|mut r| {
-                let v = *r;
-                *r = (false, false);
-                v
-            })
-            .unwrap_or((false, false));
+        let tray_requests = lock_or_log!(self.tray_requests, "запросы трея")
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        let mut want_show = false;
+        let mut want_quit = false;
+        let mut want_play_pause = false;
+        let mut want_next = false;
+        let mut want_prev = false;
+        for request in tray_requests {
+            match request {
+                TrayRequest::Show => want_show = true,
+                TrayRequest::Quit => want_quit = true,
+                TrayRequest::PlayPause => want_play_pause = true,
+                TrayRequest::Next => want_next = true,
+                TrayRequest::Prev => want_prev = true,
+                TrayRequest::ShowPanel {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => self.open_tray_panel(&ctx, x, y, width, height),
+            }
+        }
+        // Двойной клик разворачивает окно и не должен оставлять панель висеть.
+        if want_show {
+            self.show_tray_panel = false;
+            self.tray_panel_was_focused = false;
+        }
 
         // Крестик: состояние фиксируем сразу, до скрытия в трей или выхода.
         // Если трей включён, но иконки нет (не удалось создать при старте),
@@ -1780,10 +1794,29 @@ impl eframe::App for MusicPlayerApp {
         }
 
         let audio_state = self.audio.get_state();
+
+        // Команды из трея выполняем на UI-потоке теми же методами, что и
+        // кнопки окна: системный обработчик только положил запрос в очередь.
+        if want_play_pause {
+            self.play_pause(&audio_state);
+        }
+        if want_prev {
+            self.error_streak = 0;
+            self.prev_track();
+        }
+        if want_next {
+            self.error_streak = 0;
+            self.next_track();
+        }
+
         if let Some(error) = &audio_state.error {
             self.status = error.clone();
         }
         self.check_track_finished(&audio_state);
+
+        // Меню и подсказка иконки обновляются только при реальном изменении
+        // текста (сравнение внутри Tray::update_status).
+        self.sync_tray_status(&audio_state);
 
         // Горячие клавиши обрабатываем после авто-переключения трека,
         // но до отрисовки панелей: consume_key выкупает события, поэтому
@@ -1808,6 +1841,7 @@ impl eframe::App for MusicPlayerApp {
         self.render_sidebar(ui);
         self.render_control_panel(ui);
         self.render_track_table(ui);
+        self.render_tray_panel(&ctx);
 
         let (visible, minimized) = ctx.input(|i| {
             let vp = i.viewport();
@@ -1821,7 +1855,11 @@ impl eframe::App for MusicPlayerApp {
         let comet_active = pixel_comet_progress(now).is_some();
 
         // 16 мс — пока летит комета, 50 мс — обычная работа, 1 с — окно скрыто.
-        let repaint_delay = if !window_shown {
+        // Открытая панель трея — тоже «обычная работа», даже если главное
+        // окно спрятано: иначе кнопки и hover в ней обновлялись бы раз в секунду.
+        let repaint_delay = if self.show_tray_panel {
+            Duration::from_millis(50)
+        } else if !window_shown {
             Duration::from_secs(1)
         } else if comet_active {
             Duration::from_millis(16)

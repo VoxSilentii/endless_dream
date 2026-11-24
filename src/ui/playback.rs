@@ -117,6 +117,22 @@ impl MusicPlayerApp {
         self.play_track(prev_index);
     }
 
+    /// Play/Pause — единая точка входа для кнопки в панели, горячей клавиши,
+    /// меню трея и всплывающей панели. Иначе четыре копии одной логики
+    /// расходились бы при изменениях.
+    pub(super) fn play_pause(&mut self, audio_state: &AudioState) {
+        self.error_streak = 0;
+        if audio_state.is_playing {
+            self.audio.send(AudioCommand::Pause);
+        } else if audio_state.is_paused {
+            self.audio.send(AudioCommand::Resume);
+        } else if let Some(index) = self.selected_track {
+            self.play_track(index);
+        } else if !self.tracks.is_empty() {
+            self.play_track(0);
+        }
+    }
+
     /// Вызывается, когда трек доиграл до конца сам по себе (не вручную).
     /// В отличие от next_track() учитывает режим повтора.
     ///
