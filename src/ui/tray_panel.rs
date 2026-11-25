@@ -261,6 +261,10 @@ impl MusicPlayerApp {
             return;
         };
         if !open {
+            // Панель закрыли из главного окна: прячем её окно сразу, не
+            // дожидаясь, пока egui удалит viewport на следующем проходе.
+            // Иначе окно успевает мигнуть чёрным силуэтом.
+            ctx.send_viewport_cmd_to(Self::tray_panel_id(), egui::ViewportCommand::Visible(false));
             return;
         }
 
@@ -349,12 +353,15 @@ fn draw_tray_panel(
     };
 
     if closed {
+        // Скрываем окно в этом же кадре. Иначе до следующего прохода главного
+        // окна egui успевает очистить панель пустым цветом — остаётся
+        // чёрный силуэт карточки.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         // Просим главное окно перерисоваться: на следующем проходе оно
         // перестанет вызывать `show_viewport_deferred`, и egui удалит viewport.
         if let Some(root) = get_wake_ctx(wake) {
             root.request_repaint_of(egui::ViewportId::ROOT);
         }
-        return;
     }
 
     let window = ui.max_rect();

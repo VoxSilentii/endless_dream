@@ -162,9 +162,6 @@ fn double_click_interval() -> Duration {
 
 /// Состояние распознавания одиночного/двойного клика по иконке.
 struct TrayClickState {
-    /// Растёт при каждом клике: фоновый таймер одиночного клика сверяет
-    /// поколение и не срабатывает, если за это время пришёл второй клик.
-    generation: u64,
     /// Время первого клика из текущей пары.
     last_click: Option<Instant>,
     /// После распознанного двойного клика игнорируем «хвостовой» Click,
@@ -630,16 +627,14 @@ fn main() -> eframe::Result<()> {
 
     // Клик по иконке: одиночный — панель управления, двойной — главное окно.
     //
-    // tray-icon 0.19 присылает нативное DoubleClick только на Windows.
-    // На остальных платформах пара кликов распознаётся таймером. На Windows
-    // таймер тоже нужен для ПЕРВОГО клика: иначе панель успевала бы
-    // показаться до прихода DoubleClick и мигала бы перед окном. Нативное
-    // событие при этом используется и сразу отменяет отложенный одиночный
-    // клик.
+    // Панель показываем сразу по отпусканию кнопки, не дожидаясь системного
+    // интервала двойного клика: раньше она появлялась только через ~500 мс.
+    // Если пришёл второй клик или нативный DoubleClick (Windows), они
+    // закрывают панель и открывают главное окно. «Хвостовой» Click после
+    // DoubleClick подавляем, чтобы панель не открылась снова.
     let tray_wake_ctx = Arc::clone(&wake_ctx);
     let tray_wake_requests = Arc::clone(&tray_requests);
     let tray_click_state = Arc::new(Mutex::new(TrayClickState {
-        generation: 0,
         last_click: None,
         suppress_until: None,
     }));
@@ -655,16 +650,13 @@ fn main() -> eframe::Result<()> {
                 let now = Instant::now();
                 let interval = double_click_interval();
 
-                let mut single_click = None;
-                let mut double_click = false;
-                {
+                let show_panel = {
                     let Some(mut state) = lock_or_log!(tray_click_state, "клики трея")
                     else {
                         return;
                     };
 
-                    // «Хвост» нативного DoubleClick: второй Click уже не
-                    // должен запускать новый одиночный таймер.
+                    // «Хвост» нативного DoubleClick уже отработал.
                     if state.suppress_until.is_some_and(|until| now < until) {
                         return;
                     }
@@ -675,54 +667,27 @@ fn main() -> eframe::Result<()> {
 
                     if is_double {
                         state.last_click = None;
-                        state.generation += 1;
                         state.suppress_until = Some(now + interval);
-                        double_click = true;
+                        false
                     } else {
                         state.last_click = Some(now);
-                        state.generation += 1;
-                        single_click = Some((state.generation, now, rect));
+                        true
                     }
-                }
+                };
 
-                if double_click {
+                if show_panel {
+                    enqueue_tray_request(
+                        &tray_wake_requests,
+                        &tray_wake_ctx,
+                        TrayRequest::ShowPanel {
+                            x: rect.position.x,
+                            y: rect.position.y,
+                            width: rect.size.width as f64,
+                            height: rect.size.height as f64,
+                        },
+                    );
+                } else {
                     enqueue_tray_request(&tray_wake_requests, &tray_wake_ctx, TrayRequest::Show);
-                    return;
-                }
-
-                if let Some((generation, click_time, rect)) = single_click {
-                    let requests = Arc::clone(&tray_wake_requests);
-                    let wake_ctx = Arc::clone(&tray_wake_ctx);
-                    let state = Arc::clone(&tray_click_state);
-                    std::thread::spawn(move || {
-                        std::thread::sleep(interval + Duration::from_millis(10));
-
-                        // Пока спали, мог прийти второй клик: он увеличил
-                        // поколение и/или сбросил last_click. Тогда это
-                        // двойной клик, и панель показывать нельзя.
-                        let still_pending =
-                            lock_or_log!(state, "клики трея").is_some_and(|mut s| {
-                                if s.generation == generation && s.last_click == Some(click_time) {
-                                    s.last_click = None;
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-
-                        if still_pending {
-                            enqueue_tray_request(
-                                &requests,
-                                &wake_ctx,
-                                TrayRequest::ShowPanel {
-                                    x: rect.position.x,
-                                    y: rect.position.y,
-                                    width: rect.size.width as f64,
-                                    height: rect.size.height as f64,
-                                },
-                            );
-                        }
-                    });
                 }
             }
             TrayIconEvent::DoubleClick {
@@ -730,7 +695,6 @@ fn main() -> eframe::Result<()> {
                 ..
             } => {
                 if let Some(mut state) = lock_or_log!(tray_click_state, "клики трея") {
-                    state.generation += 1;
                     state.last_click = None;
                     state.suppress_until = Some(Instant::now() + double_click_interval());
                 }
