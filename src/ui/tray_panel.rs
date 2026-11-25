@@ -8,16 +8,17 @@
 //! тот же `egui::Context`, та же очередь `TrayRequest`, никакой синхронизации
 //! между процессами.
 //!
-//! Вся графика (фон, туманности, планета с кольцами, звёзды, рамка, плашка
-//! и кнопки) рисуется в маленький пиксельный буфер 180×80 и показывается
-//! текстурой с `TextureOptions::NEAREST` — то есть честными квадратными
-//! пикселями без сглаживания. Буфер пересобирается только при смене
-//! состояния (play/pause, наведение, нажатие), а не каждый кадр.
+//! Вся графика (фон, туманности, планета с кольцами, звёзды, рамка и кнопки)
+//! рисуется в маленький пиксельный буфер 160×64 и показывается текстурой с
+//! `TextureOptions::NEAREST` — то есть честными квадратными пикселями без
+//! сглаживания. Буфер пересобирается только при смене состояния
+//! (play/pause, наведение, нажатие), а не каждый кадр.
 //! Текст остаётся обычным egui-текстом.
 //!
-//! Окно прозрачное: снаружи пиксельной карточки ничего не видно. Позиция
-//! задаётся окну один раз при открытии, дальше его двигает система — поэтому
-//! перетаскивание не дёргается.
+//! Снаружи карточки ничего не видно: окно обрезается по её ступенчатому
+//! контуру через `SetWindowRgn`, потому что альфа окна на Windows не всегда
+//! композитится. Позиция задаётся окну один раз при открытии, дальше его
+//! двигает система — поэтому перетаскивание не дёргается.
 
 use super::MusicPlayerApp;
 use crate::audio::AudioState;
@@ -29,22 +30,22 @@ use std::sync::{Arc, Mutex};
 // Тема: размеры (в пикселях арта) и палитра
 // ============================================================
 
-/// Каждый пиксель арта = 2 логических точки. Панель 160×66 арт-пикселей
-/// даёт компактные 320×132 логических точки.
+/// Каждый пиксель арта = 2 логических точки. Панель 160×64 арт-пикселей
+/// даёт компактные 320×128 логических точек.
 const ART_SCALE: f32 = 2.0;
 const ART_W: usize = 160;
 const ART_H: usize = 64;
 
-/// Карточка: чуть отступает от краёв окна, чтобы внешнему свечению было
-/// куда рисоваться.
+/// Карточка чуть отступает от краёв окна, чтобы область окна можно было
+/// обрезать точно по её ступенчатому контуру без срезанных пикселей.
 const CARD: (i32, i32, i32, i32) = (3, 3, 157, 59);
 const CARD_RADIUS: i32 = 6;
 
-/// Кнопки стоят прямо на карточке и слегка выступают за нижнюю границу —
-/// отдельной прямоугольной подложки нет.
-const PREV: (i32, i32, i32, i32) = (47, 42, 65, 60);
-const PLAY: (i32, i32, i32, i32) = (71, 42, 89, 60);
-const NEXT: (i32, i32, i32, i32) = (95, 42, 113, 60);
+/// Кнопки стоят прямо на карточке: верх приподнят, чтобы не наезжать на
+/// внутреннюю линию рамки.
+const PREV: (i32, i32, i32, i32) = (47, 36, 65, 54);
+const PLAY: (i32, i32, i32, i32) = (71, 36, 89, 54);
+const NEXT: (i32, i32, i32, i32) = (95, 36, 113, 54);
 
 /// Планета: крупная, прижата к правому краю и частично уходит за него.
 const PLANET_CX: i32 = 150;
@@ -63,8 +64,10 @@ const BG_BOTTOM: Rgb = (19, 16, 52);
 const NEBULA_PURPLE: Rgb = (74, 52, 160);
 const NEBULA_BLUE: Rgb = (36, 54, 142);
 const FRAME: Rgb = (119, 120, 232);
-const FRAME_DARK: Rgb = (41, 46, 105);
 const FRAME_LIGHT: Rgb = (166, 160, 255);
+/// Внутренняя линия рамки: непрозрачный ровный цвет, чтобы она не меняла
+/// оттенок поверх туманностей и звёзд.
+const INNER_LINE: Rgb = (46, 48, 108);
 
 // Планета.
 const PLANET_DARK: Rgb = (30, 25, 62);
@@ -107,6 +110,9 @@ pub(crate) struct TrayPanelState {
     /// Позиция уже применена при создании окна. После этого `with_position`
     /// не передаём: иначе каждый кадр перебивал бы системное перетаскивание.
     pub positioned: bool,
+    /// Окно уже обрезано по контуру карточки. Сбрасывается при открытии:
+    /// после закрытия egui создаёт окно заново.
+    shaped: bool,
     pub pos: egui::Pos2,
     pub title: String,
     pub artist: String,
@@ -186,6 +192,8 @@ impl MusicPlayerApp {
             state.focused = false;
             // Окно могло быть пересоздано — позицию нужно применить заново.
             state.positioned = false;
+            // И контур окна тоже: при открытии egui создаёт новое окно.
+            state.shaped = false;
             // Перетащенную позицию расчёт по иконке не перебивает.
             if !state.moved {
                 state.pos = pos;
@@ -313,6 +321,11 @@ fn draw_tray_panel(
         }
         // Окно существует: builder больше не должен трогать позицию.
         state.positioned = true;
+        // Первый кадр после открытия: обрезаем окно по контуру карточки,
+        // чтобы по углам не проступал чёрный фон прозрачного окна.
+        if !state.shaped {
+            state.shaped = shape_panel_window(&ctx);
+        }
 
         if focused == Some(true) {
             state.focused = true;
@@ -435,6 +448,132 @@ fn draw_tray_panel(
     }
 }
 
+/// Обрезает окно панели по ступенчатому контуру карточки.
+///
+/// Альфа окна на Windows композитится не всегда, поэтому прозрачный фон по
+/// углам превращался бы в чёрные квадраты. Регион окна строится из тех же
+/// `in_card`-пикселей, что и арт, — окно повторяет край карточки один в один
+/// и не принимает клики мимо неё.
+///
+/// Возвращает `true`, когда окно найдено и регион применён.
+#[cfg(target_os = "windows")]
+fn shape_panel_window(ctx: &egui::Context) -> bool {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CombineRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId,
+    };
+
+    struct Finder {
+        pid: u32,
+        expected_width: i32,
+        found: HWND,
+    }
+
+    /// Ширина карточки в строке `y` (в пикселях арта).
+    fn row_span(y: i32) -> Option<(i32, i32)> {
+        let (x0, _, x1, _) = CARD;
+        let mut lo = None;
+        let mut hi = None;
+        for x in x0..x1 {
+            if in_card(x, y) {
+                lo.get_or_insert(x);
+                hi = Some(x);
+            }
+        }
+        lo.zip(hi)
+    }
+
+    unsafe extern "system" fn find_panel(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let finder = unsafe { &mut *(lparam as *mut Finder) };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid != finder.pid {
+            return 1;
+        }
+        let mut title = [0u16; 64];
+        let len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
+        if len <= 0 || String::from_utf16_lossy(&title[..len as usize]) != "Endless Dream" {
+            return 1;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+            return 1;
+        }
+        if (rect.right - rect.left - finder.expected_width).abs() > 8 {
+            return 1;
+        }
+        finder.found = hwnd;
+        0 // нашли — останавливаем перебор
+    }
+
+    let expected_width = (PANEL_WIDTH * ctx.pixels_per_point()).round() as i32;
+    if expected_width <= 0 {
+        return false;
+    }
+    let mut finder = Finder {
+        pid: unsafe { GetCurrentProcessId() },
+        expected_width,
+        found: std::ptr::null_mut(),
+    };
+    unsafe { EnumWindows(Some(find_panel), &mut finder as *mut Finder as LPARAM) };
+    if finder.found.is_null() {
+        return false;
+    }
+
+    let scale = expected_width as f32 / ART_W as f32;
+    let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+    if region.is_null() {
+        return false;
+    }
+
+    // Соседние строки с одинаковой шириной склеиваем в один прямоугольник —
+    // регион получается из десятка прямоугольников, а не из сотни.
+    let mut run_start = 0;
+    let mut run_span = row_span(0);
+    for y in 1..=ART_H as i32 {
+        let span = if y < ART_H as i32 { row_span(y) } else { None };
+        if span != run_span {
+            if let Some((lo, hi)) = run_span {
+                let row = unsafe {
+                    CreateRectRgn(
+                        (lo as f32 * scale).floor() as i32,
+                        (run_start as f32 * scale).floor() as i32,
+                        ((hi + 1) as f32 * scale).ceil() as i32,
+                        (y as f32 * scale).ceil() as i32,
+                    )
+                };
+                if !row.is_null() {
+                    unsafe { CombineRgn(region, region, row, RGN_OR) };
+                    unsafe { DeleteObject(row) };
+                }
+            }
+            run_span = span;
+            run_start = y;
+        }
+    }
+
+    // При успехе система забирает регион себе, при ошибке — удаляем сами.
+    if unsafe { SetWindowRgn(finder.found, region, 1) } == 0 {
+        unsafe { DeleteObject(region) };
+        return false;
+    }
+    true
+}
+
+#[cfg(not(target_os = "windows"))]
+fn shape_panel_window(_ctx: &egui::Context) -> bool {
+    true
+}
+
 /// Заголовок и исполнитель поверх пиксельного фона.
 ///
 /// Текст — обычный моноширинный egui-шрифт; длинные названия обрезаются
@@ -538,7 +677,7 @@ fn render_art(is_playing: bool, hovered: Option<u8>, pressed: Option<u8>) -> egu
     egui::ColorImage::new([ART_W, ART_H], canvas.px)
 }
 
-/// Тёмный космический фон с туманностями и слабыми горизонтальными линиями.
+/// Тёмный космический фон с туманностями.
 fn paint_background(canvas: &mut Canvas) {
     let (x0, y0, x1, y1) = CARD;
     for y in y0..y1 {
@@ -561,15 +700,6 @@ fn paint_background(canvas: &mut Canvas) {
                 color = mix(color, NEBULA_BLUE, (1.0 - d) * 0.32);
             }
             canvas.put(x, y, color);
-        }
-    }
-
-    // Тонкие декоративные линии у правого нижнего края.
-    for (y, strength) in [(49, 0.16_f32), (52, 0.12), (55, 0.08)] {
-        for x in 112..(x1 - 6) {
-            if in_card(x, y) {
-                blend(canvas, x, y, FRAME_LIGHT, strength);
-            }
         }
     }
 }
@@ -756,33 +886,9 @@ fn paint_large_star(canvas: &mut Canvas) {
     }
 }
 
-/// Рамка карточки: тёмный внешний контур, светлая линия и внешнее свечение.
+/// Рамка карточки: тёмный внешний контур и ровная внутренняя линия.
 fn paint_card_border(canvas: &mut Canvas) {
     let (x0, y0, x1, y1) = CARD;
-
-    // Внешнее свечение: два слоя полупрозрачных пикселей вокруг карточки.
-    for y in y0 - 3..y1 + 3 {
-        for x in x0 - 3..x1 + 3 {
-            if in_card(x, y) {
-                continue;
-            }
-            let near = (x0 - 3..x0 + 3).contains(&x)
-                || (x1 - 3..x1 + 3).contains(&x)
-                || (y0 - 3..y0 + 3).contains(&y)
-                || (y1 - 3..y1 + 3).contains(&y);
-            if !near {
-                continue;
-            }
-            let d = card_edge_distance(x, y);
-            let (color, a) = match d {
-                1 => (FRAME_DARK, 210),
-                2 => (FRAME, 90),
-                3 => (FRAME, 40),
-                _ => continue,
-            };
-            canvas.put_alpha(x, y, color, a);
-        }
-    }
 
     // Основная линия рамки.
     for y in y0..y1 {
@@ -803,29 +909,23 @@ fn paint_card_border(canvas: &mut Canvas) {
         }
     }
 
-    // Тонкая внутренняя линия для глубины.
-    for y in y0 + 2..y1 - 2 {
-        for x in x0 + 2..x1 - 2 {
-            if !in_card(x, y) {
+    // Внутренняя линия на расстоянии двух пикселей от края: одна ровная
+    // строка непрозрачного цвета, без наложений на декор.
+    let inset = (x0 + 2, y0 + 2, x1 - 2, y1 - 2);
+    let inset_radius = (CARD_RADIUS - 2).max(1);
+    for y in inset.1..inset.3 {
+        for x in inset.0..inset.2 {
+            if !in_round_rect(x, y, inset, inset_radius) {
                 continue;
             }
-            let inner_edge = !in_card(x - 1, y)
-                || !in_card(x + 1, y)
-                || !in_card(x, y - 1)
-                || !in_card(x, y + 1)
-                || !in_card(x - 2, y)
-                || !in_card(x + 2, y)
-                || !in_card(x, y - 2)
-                || !in_card(x, y + 2);
-            if inner_edge {
-                blend(canvas, x, y, FRAME, 0.14);
+            let edge = !in_round_rect(x - 1, y, inset, inset_radius)
+                || !in_round_rect(x + 1, y, inset, inset_radius)
+                || !in_round_rect(x, y - 1, inset, inset_radius)
+                || !in_round_rect(x, y + 1, inset, inset_radius);
+            if edge {
+                canvas.put(x, y, INNER_LINE);
             }
         }
-    }
-
-    // Разделитель между «иконкой» и текстом.
-    for y in 9..=36 {
-        blend(canvas, 36, y, FRAME_LIGHT, 0.28);
     }
 }
 
@@ -844,9 +944,10 @@ fn paint_buttons(canvas: &mut Canvas, is_playing: bool, hovered: Option<u8>, pre
         };
 
         // Свечение: у центральной кнопки постоянное, у боковых — при наведении.
+        // Намеренно мягкое, чтобы не забивать карточку.
         if is_play || hover {
             let glow = if is_play { PLAY_FILL } else { FRAME };
-            let strength = if is_play || hover { 0.42 } else { 0.0 };
+            let strength = if is_play { 0.28 } else { 0.20 };
             for y in rect.1 - 2..rect.3 + 2 {
                 for x in rect.0 - 2..rect.2 + 2 {
                     if in_round_rect(x, y, rect, 3) {
@@ -968,14 +1069,6 @@ impl Canvas {
         }
     }
 
-    /// Заменяет пиксель полупрозрачным цветом (для свечения вне карточки).
-    fn put_alpha(&mut self, x: i32, y: i32, color: Rgb, a: u8) {
-        if self.in_bounds(x, y) {
-            self.px[y as usize * self.w + x as usize] =
-                egui::Color32::from_rgba_unmultiplied(color.0, color.1, color.2, a);
-        }
-    }
-
     /// Смешивает цвет с уже нарисованным пикселем. Прозрачные пиксели
     /// остаются прозрачными — так декор не выходит за карточку.
     fn blend(&mut self, x: i32, y: i32, color: Rgb, t: f32) {
@@ -996,16 +1089,15 @@ impl Canvas {
         );
     }
 
-    /// Смешивает полупрозрачный цвет поверх любого пикселя, включая
-    /// прозрачный фон окна (для мягкого свечения).
+    /// Смешивает полупрозрачный цвет поверх пикселя. Прозрачные пиксели
+    /// заполняются цветом: вся видимая область ограничена контуром карточки.
     fn blend_alpha(&mut self, x: i32, y: i32, color: Rgb, t: f32) {
         if !self.in_bounds(x, y) {
             return;
         }
         let c = self.px[y as usize * self.w + x as usize];
         if c.a() == 0 {
-            let a = (t.clamp(0.0, 1.0) * 255.0) as u8;
-            self.put_alpha(x, y, color, a);
+            self.put(x, y, color);
         } else {
             self.blend(x, y, color, t);
         }
@@ -1026,30 +1118,6 @@ fn blend(canvas: &mut Canvas, x: i32, y: i32, color: Rgb, t: f32) {
 
 fn in_card(x: i32, y: i32) -> bool {
     in_round_rect(x, y, CARD, CARD_RADIUS)
-}
-
-/// Дистанция по Чебышёву до края карточки: 0 — внутри, 1 — сразу снаружи.
-fn card_edge_distance(x: i32, y: i32) -> i32 {
-    if in_card(x, y) {
-        return 0;
-    }
-    let mut d: i32 = 0;
-    for radius in 1..=4_i32 {
-        for dy in -radius..=radius {
-            for dx in -radius..=radius {
-                if dx.abs().max(dy.abs()) != radius {
-                    continue;
-                }
-                if in_card(x + dx, y + dy) {
-                    d = radius;
-                }
-            }
-        }
-        if d > 0 {
-            break;
-        }
-    }
-    d
 }
 
 fn in_rect(x: i32, y: i32, rect: (i32, i32, i32, i32)) -> bool {
