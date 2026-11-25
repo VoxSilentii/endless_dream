@@ -41,16 +41,27 @@ const ART_H: usize = 64;
 const CARD: (i32, i32, i32, i32) = (3, 3, 157, 59);
 const CARD_RADIUS: i32 = 6;
 
-/// Кнопки стоят прямо на карточке: верх приподнят, чтобы не наезжать на
-/// внутреннюю линию рамки.
-const PREV: (i32, i32, i32, i32) = (47, 36, 65, 54);
-const PLAY: (i32, i32, i32, i32) = (71, 36, 89, 54);
-const NEXT: (i32, i32, i32, i32) = (95, 36, 113, 54);
+/// Внешний контур свечения: окно обрезается по нему вместе с карточкой,
+/// поэтому ступенчатый ореол вокруг рамки виден целиком.
+const HALO: (i32, i32, i32, i32) = (1, 1, 159, 61);
+const HALO_RADIUS: i32 = 8;
 
-/// Планета: крупная, прижата к правому краю и частично уходит за него.
-const PLANET_CX: i32 = 150;
+/// Общая панель транспорта: стоит на карточке и немного выступает за её
+/// нижнюю границу, до самого края окна.
+const PANEL: (i32, i32, i32, i32) = (44, 38, 116, 62);
+const PANEL_RADIUS: i32 = 5;
+
+const PREV: (i32, i32, i32, i32) = (48, 41, 66, 59);
+const PLAY: (i32, i32, i32, i32) = (71, 41, 89, 59);
+const NEXT: (i32, i32, i32, i32) = (94, 41, 112, 59);
+
+/// Планета примерно на четверть меньше прежней, прижата к правому краю и
+/// частично уходит за внутренний контур.
+const PLANET_CX: i32 = 152;
 const PLANET_CY: i32 = 24;
-const PLANET_R: i32 = 25;
+const PLANET_R: i32 = 20;
+const RING_RX: f32 = 27.0;
+const RING_RY: f32 = 7.0;
 
 const PANEL_WIDTH: f32 = ART_W as f32 * ART_SCALE;
 const PANEL_HEIGHT: f32 = ART_H as f32 * ART_SCALE;
@@ -58,33 +69,54 @@ const PANEL_GAP: f32 = 4.0;
 
 type Rgb = (u8, u8, u8);
 
-// Фон и рамка.
-const BG_TOP: Rgb = (9, 11, 27);
-const BG_BOTTOM: Rgb = (19, 16, 52);
-const NEBULA_PURPLE: Rgb = (74, 52, 160);
-const NEBULA_BLUE: Rgb = (36, 54, 142);
-const FRAME: Rgb = (119, 120, 232);
-const FRAME_LIGHT: Rgb = (166, 160, 255);
-/// Внутренняя линия рамки: непрозрачный ровный цвет, чтобы она не меняла
-/// оттенок поверх туманностей и звёзд.
-const INNER_LINE: Rgb = (46, 48, 108);
+// Фон: четыре оттенка, между которыми переход рисуется пиксельным
+// дизерингом (без сглаженных градиентов).
+const BG_STOPS: [Rgb; 4] = [(7, 8, 21), (9, 10, 30), (12, 12, 42), (16, 14, 54)];
+const NEBULA_PURPLE: Rgb = (72, 50, 158);
+const NEBULA_BLUE: Rgb = (34, 52, 140);
+const NEBULA_INDIGO: Rgb = (30, 26, 78);
 
-// Планета.
-const PLANET_DARK: Rgb = (30, 25, 62);
-const PLANET_LIGHT: Rgb = (118, 104, 212);
-const PLANET_RIM: Rgb = (168, 158, 255);
-const RING_MAIN: Rgb = (134, 126, 226);
-const RING_LIGHT: Rgb = (196, 190, 255);
+/// Матрица Байера 4×4 для ступенчатых переходов и мягких теней планеты.
+const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+
+// Рамка.
+const HALO_INNER: Rgb = (54, 40, 120);
+const HALO_OUTER: Rgb = (22, 17, 52);
+const FRAME: Rgb = (122, 122, 232);
+const FRAME_LIGHT: Rgb = (170, 164, 255);
+/// Внутренний светлый контур: непрозрачный ровный цвет, чтобы линия не
+/// меняла оттенок поверх туманностей и звёзд.
+const INNER_LINE: Rgb = (92, 88, 172);
+
+// Планета: несколько оттенков фиолетового, тёмные «моря» и кратеры.
+const PLANET_SHADES: [Rgb; 5] = [
+    (20, 17, 44),
+    (34, 28, 76),
+    (52, 42, 108),
+    (86, 74, 172),
+    (128, 114, 220),
+];
+const PLANET_SEA: Rgb = (13, 11, 32);
+const PLANET_RIM: Rgb = (178, 168, 255);
+const RING_MAIN: Rgb = (122, 112, 214);
+const RING_LIGHT: Rgb = (188, 180, 255);
+const RING_DARK: Rgb = (60, 52, 126);
+
+// Панель транспорта.
+const PANEL_TOP: Rgb = (17, 16, 41);
+const PANEL_BOTTOM: Rgb = (7, 7, 18);
+const PANEL_LINE: Rgb = (116, 108, 212);
+const PANEL_INNER: Rgb = (44, 40, 96);
 
 // Кнопки.
-const BTN_FILL: Rgb = (40, 41, 92);
-const BTN_FILL_HOVER: Rgb = (62, 58, 132);
-const BTN_FILL_DOWN: Rgb = (28, 28, 64);
-const BTN_LINE: Rgb = (124, 122, 208);
-const PLAY_FILL: Rgb = (104, 88, 240);
-const PLAY_FILL_HOVER: Rgb = (128, 112, 255);
-const PLAY_FILL_DOWN: Rgb = (82, 68, 198);
-const PLAY_LINE: Rgb = (182, 172, 255);
+const BTN_FILL: Rgb = (36, 37, 84);
+const BTN_FILL_HOVER: Rgb = (58, 54, 124);
+const BTN_FILL_DOWN: Rgb = (26, 26, 60);
+const BTN_LINE: Rgb = (118, 116, 202);
+const PLAY_FILL: Rgb = (108, 90, 244);
+const PLAY_FILL_HOVER: Rgb = (132, 116, 255);
+const PLAY_FILL_DOWN: Rgb = (84, 70, 200);
+const PLAY_LINE: Rgb = (188, 178, 255);
 const ICON_WHITE: Rgb = (242, 244, 255);
 
 // Текст.
@@ -480,13 +512,13 @@ fn shape_panel_window(ctx: &egui::Context) -> bool {
         found: HWND,
     }
 
-    /// Ширина карточки в строке `y` (в пикселях арта).
+    /// Ширина видимой области окна в строке `y` (в пикселях арта):
+    /// карточка со свечением плюс выступающая панель транспорта.
     fn row_span(y: i32) -> Option<(i32, i32)> {
-        let (x0, _, x1, _) = CARD;
         let mut lo = None;
         let mut hi = None;
-        for x in x0..x1 {
-            if in_card(x, y) {
+        for x in 0..ART_W as i32 {
+            if in_round_rect(x, y, HALO, HALO_RADIUS) || in_round_rect(x, y, PANEL, PANEL_RADIUS) {
                 lo.get_or_insert(x);
                 hi = Some(x);
             }
@@ -680,40 +712,65 @@ fn render_art(is_playing: bool, hovered: Option<u8>, pressed: Option<u8>) -> egu
     paint_large_star(&mut canvas);
     paint_stars_foreground(&mut canvas);
     paint_card_border(&mut canvas);
+    paint_control_panel(&mut canvas);
     paint_buttons(&mut canvas, is_playing, hovered, pressed);
     egui::ColorImage::new([ART_W, ART_H], canvas.px)
 }
 
-/// Тёмный космический фон с туманностями.
+/// Тёмный космический фон: пиксельный дизеринг вместо размытого градиента,
+/// две туманности и едва заметная индиговая дымка сверху.
 fn paint_background(canvas: &mut Canvas) {
     let (x0, y0, x1, y1) = CARD;
     for y in y0..y1 {
         let t = (y - y0) as f32 / (y1 - y0 - 1) as f32;
-        let base = mix(BG_TOP, BG_BOTTOM, t);
         for x in x0..x1 {
             if !in_card(x, y) {
                 continue;
             }
-            let mut color = base;
+            let mut color = bg_color(x, y, t);
 
-            // Фиолетовое свечение под планетой справа.
-            let d = dist(x, y, PLANET_CX - 12, PLANET_CY + 6) / 62.0;
+            // Фиолетовое свечение за планетой справа.
+            let d = dist(x, y, PLANET_CX - 16, PLANET_CY + 10) / 52.0;
             if d < 1.0 {
-                color = mix(color, NEBULA_PURPLE, (1.0 - d) * 0.5);
+                color = mix(color, NEBULA_PURPLE, quantize((1.0 - d) * 0.32));
             }
             // Холодное синее — слева снизу.
-            let d = dist(x, y, 20, 76) / 58.0;
+            let d = dist(x, y, 16, 66) / 54.0;
             if d < 1.0 {
-                color = mix(color, NEBULA_BLUE, (1.0 - d) * 0.32);
+                color = mix(color, NEBULA_BLUE, quantize((1.0 - d) * 0.24));
+            }
+            // Индиговая дымка у верхней кромки.
+            let d = dist(x, y, 72, 2) / 46.0;
+            if d < 1.0 {
+                color = mix(color, NEBULA_INDIGO, quantize((1.0 - d) * 0.18));
             }
             canvas.put(x, y, color);
         }
     }
 }
 
+/// Цвет фона по вертикали: четыре оттенка, между ними — дизеринг Байера.
+fn bg_color(x: i32, y: i32, t: f32) -> Rgb {
+    let pos = t.clamp(0.0, 1.0) * (BG_STOPS.len() - 1) as f32;
+    let index = (pos.floor() as usize).min(BG_STOPS.len() - 2);
+    let frac = pos - index as f32;
+    let threshold = (BAYER[(y & 3) as usize][(x & 3) as usize] as f32 + 0.5) / 16.0;
+    if frac > threshold {
+        BG_STOPS[index + 1]
+    } else {
+        BG_STOPS[index]
+    }
+}
+
+/// Мягкое смешение с шагом 1/6: туманности остаются ступенчатыми, а не
+/// размытыми.
+fn quantize(t: f32) -> f32 {
+    (t.clamp(0.0, 1.0) * 6.0).round() / 6.0
+}
+
 fn paint_stars(canvas: &mut Canvas) {
     let mut seed: u32 = 0x9e37_79b9;
-    for i in 0..48 {
+    for i in 0..70 {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let fx = (seed >> 9 & 0x7FFF) as f32 / 32_767.0;
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -725,35 +782,40 @@ fn paint_stars(canvas: &mut Canvas) {
             continue;
         }
 
-        let color = match i % 6 {
+        let color = match i % 7 {
             0 => (238, 240, 255),
-            1 => (202, 204, 255),
-            2 => (170, 172, 238),
-            3 => (140, 144, 210),
-            _ => (108, 112, 175),
+            1 => (204, 206, 255),
+            2 => (174, 176, 240),
+            3 => (146, 150, 214),
+            4 => (120, 124, 190),
+            5 => (100, 104, 166),
+            _ => (84, 88, 148),
         };
         canvas.put(x, y, color);
-        if i % 9 == 0 {
-            blend(canvas, x + 1, y, color, 0.45);
-            blend(canvas, x, y + 1, color, 0.45);
+        if i % 11 == 0 {
+            blend(canvas, x + 1, y, color, 0.4);
+            blend(canvas, x, y + 1, color, 0.4);
         }
     }
 }
 
-/// Звёзды, которые рисуются поверх планеты и крупной звезды: маленькие
-/// акценты, чтобы декор не выглядел плоским.
+/// Яркие звёзды-акценты разного размера: маленькие крестики и одиночные
+/// точки. Немного, чтобы не перегружать карточку.
 fn paint_stars_foreground(canvas: &mut Canvas) {
-    for (x, y, r) in [(10, 7, 2), (30, 9, 1), (9, 38, 2), (30, 41, 1)] {
-        plus(canvas, x, y, r, (196, 198, 255));
+    for (x, y, r) in [(9, 39, 2), (29, 47, 1), (8, 8, 1), (31, 11, 1)] {
+        plus(canvas, x, y, r, (204, 206, 255));
     }
-    for (x, y, r) in [(120, 10, 1), (128, 45, 2), (111, 54, 1)] {
+    for (x, y, r) in [(130, 12, 1), (140, 47, 2), (127, 50, 1)] {
         plus(canvas, x, y, r, (172, 168, 246));
+    }
+    for (x, y) in [(26, 33), (137, 57), (121, 54)] {
+        canvas.put(x, y, (150, 148, 224));
     }
 }
 
 fn paint_planet(canvas: &mut Canvas) {
     // Ореол вокруг планеты — мягкий слой, сами пиксели планеты не размываются.
-    let halo = PLANET_R + 13;
+    let halo = PLANET_R + 10;
     for y in (PLANET_CY - halo).max(CARD.1)..(PLANET_CY + halo).min(CARD.3) {
         for x in (PLANET_CX - halo).max(CARD.0)..(PLANET_CX + halo).min(CARD.2) {
             if !in_card(x, y) {
@@ -762,15 +824,15 @@ fn paint_planet(canvas: &mut Canvas) {
             let d = dist(x, y, PLANET_CX, PLANET_CY);
             if d > PLANET_R as f32 && d < halo as f32 {
                 let t = 1.0 - (d - PLANET_R as f32) / (halo - PLANET_R) as f32;
-                blend(canvas, x, y, (92, 70, 205), t * 0.22);
+                blend(canvas, x, y, (88, 66, 198), quantize(t * 0.2));
             }
         }
     }
 
     // Дальняя половина кольца — за планетой.
-    paint_ring(canvas, false, RING_MAIN, 0.55);
+    paint_ring(canvas, false);
 
-    // Диск: светотень сверху-слева, тёмный лимб снизу-справа.
+    // Диск: пиксельная светотень, тёмные «моря» и кратеры.
     for y in (PLANET_CY - PLANET_R)..=(PLANET_CY + PLANET_R) {
         for x in (PLANET_CX - PLANET_R)..=(PLANET_CX + PLANET_R) {
             if !in_card(x, y) {
@@ -779,40 +841,51 @@ fn paint_planet(canvas: &mut Canvas) {
             let dx = (x - PLANET_CX) as f32;
             let dy = (y - PLANET_CY) as f32;
             let d = (dx * dx + dy * dy).sqrt();
-            if d > PLANET_R as f32 {
+            if d > PLANET_R as f32 + 0.2 {
                 continue;
             }
 
-            // Освещение: источник сверху-слева.
-            let light = (0.5 - (dx * 0.5 + dy * 0.78) / PLANET_R as f32 * 0.62).clamp(0.0, 1.0);
-            let mut color = mix(PLANET_DARK, PLANET_LIGHT, light * 0.85 + 0.08);
+            // Источник света сверху-слева, терминатор — справа-снизу.
+            let light = (0.62 - (dx * 0.58 + dy * 0.82) / PLANET_R as f32 * 0.62).clamp(0.0, 1.0);
+            let mut color = dithered_shade(x, y, light, &PLANET_SHADES);
 
-            // Горизонтальные полосы поверхности.
-            if (y - PLANET_CY).rem_euclid(6) < 2 {
-                color = mix(color, (18, 15, 40), 0.14);
-            }
-            // Кратеры: тёмное дно и светлый верхний край.
-            for (ox, oy, cr) in [
-                (-9, -11, 4.2_f32),
-                (6, -3, 3.0),
-                (-2, 10, 3.6),
-                (14, 8, 2.4),
-                (4, 18, 2.0),
+            // Тёмные участки поверхности.
+            for (ox, oy, rx, ry) in [
+                (-7.0_f32, -3.0, 6.0, 4.0),
+                (4.0, 7.0, 5.0, 3.0),
+                (-1.0, -11.0, 4.0, 2.0),
             ] {
-                let cd = dist(x, y, PLANET_CX + ox, PLANET_CY + oy);
-                if cd <= cr {
-                    color = mix(color, (14, 12, 34), 0.5);
-                } else if cd <= cr + 1.0 && y < PLANET_CY + oy {
-                    color = mix(color, PLANET_RIM, 0.35);
+                let nd = ((dx - ox) / rx).powi(2) + ((dy - oy) / ry).powi(2);
+                if nd < 1.0 {
+                    color = mix(color, PLANET_SEA, quantize((1.0 - nd) * 0.55));
                 }
             }
 
-            // Лимб: светлый край сверху-слева, тёмный снизу-справа.
-            if d > PLANET_R as f32 - 1.5 {
-                if light > 0.55 {
-                    color = mix(color, PLANET_RIM, 0.6);
+            // Кратеры: тёмное дно и светлая кромка со стороны света.
+            for (ox, oy, cr) in [
+                (-8.0_f32, -6.0, 3.2),
+                (7.0, -3.0, 2.4),
+                (-3.0, 6.0, 2.6),
+                (9.0, 7.0, 1.6),
+                (-11.0, 3.0, 1.4),
+            ] {
+                let cd = ((dx - ox).powi(2) + (dy - oy).powi(2)).sqrt();
+                if cd <= cr {
+                    color = mix(color, PLANET_SEA, 0.5);
+                    if (dx - ox) + (dy - oy) > cr * 0.9 {
+                        color = mix(color, (8, 7, 20), 0.35);
+                    }
+                } else if cd <= cr + 0.9 && (dx - ox) + (dy - oy) < 0.0 {
+                    color = mix(color, PLANET_RIM, 0.4);
+                }
+            }
+
+            // Тонкий лимб: светлый сверху-слева, тёмный снизу-справа.
+            if d > PLANET_R as f32 - 1.2 {
+                if light > 0.5 {
+                    color = mix(color, PLANET_RIM, 0.5);
                 } else {
-                    color = mix(color, (10, 9, 24), 0.45);
+                    color = mix(color, (8, 7, 20), 0.55);
                 }
             }
 
@@ -821,81 +894,106 @@ fn paint_planet(canvas: &mut Canvas) {
     }
 
     // Ближняя половина кольца — поверх планеты.
-    paint_ring(canvas, true, RING_LIGHT, 0.9);
+    paint_ring(canvas, true);
 }
 
-fn paint_ring(canvas: &mut Canvas, front: bool, color: Rgb, strength: f32) {
-    let rx = 35.0_f32;
-    let ry = 9.5_f32;
-    let steps = 900;
+/// Кольцо: аккуратная дуга в один-два пикселя, задняя половина темнее.
+fn paint_ring(canvas: &mut Canvas, front: bool) {
+    let steps = 1400;
     for i in 0..steps {
         let a = i as f32 / steps as f32 * std::f32::consts::TAU;
-        let ey = ry * a.sin();
+        let ey = RING_RY * a.sin();
         if (ey >= 0.0) != front {
             continue;
         }
-        let ex = rx * a.cos();
+        let ex = RING_RX * a.cos();
         let x = PLANET_CX + ex.round() as i32;
         let y = PLANET_CY + ey.round() as i32;
         if !in_card(x, y) {
             continue;
         }
-        blend(canvas, x, y, color, strength);
         if front {
-            blend(canvas, x, y + 1, color, strength * 0.45);
+            // Передняя дуга: светлая линия с тёмной подложкой.
+            blend(canvas, x, y, RING_LIGHT, 0.9);
+            blend(canvas, x, y + 1, RING_MAIN, 0.7);
+            blend(canvas, x, y - 1, RING_DARK, 0.35);
+        } else {
+            // Задняя дуга уходит за планету и выглядит темнее.
+            blend(canvas, x, y, RING_DARK, 0.85);
+            blend(canvas, x, y - 1, RING_MAIN, 0.45);
         }
+    }
+}
+
+/// Ступенчатая светотень по палитре: между соседними оттенками переход
+/// рисуется дизерингом Байера.
+fn dithered_shade(x: i32, y: i32, t: f32, stops: &[Rgb]) -> Rgb {
+    let pos = t.clamp(0.0, 1.0) * (stops.len() - 1) as f32;
+    let index = (pos.floor() as usize).min(stops.len() - 2);
+    let frac = pos - index as f32;
+    let threshold = (BAYER[(y & 3) as usize][(x & 3) as usize] as f32 + 0.5) / 16.0;
+    if frac > threshold {
+        stops[index + 1]
+    } else {
+        stops[index]
     }
 }
 
 /// Большая четырёхконечная звезда слева — главный акцент декора.
 fn paint_large_star(canvas: &mut Canvas) {
     let (cx, cy) = (17, 20);
-    let arm: i32 = 7;
+    let arm: i32 = 6;
 
-    // Мягкое свечение звезды.
-    for y in cy - 11..=cy + 11 {
-        for x in cx - 11..=cx + 11 {
+    // Очень мягкое свечение, чтобы звезда светилась, но не «мылила» фон.
+    for y in cy - 8..=cy + 8 {
+        for x in cx - 8..=cx + 8 {
             if !in_card(x, y) {
                 continue;
             }
             let d = dist(x, y, cx, cy);
-            if d < 11.0 {
-                blend(canvas, x, y, (110, 86, 220), (1.0 - d / 11.0) * 0.35);
+            if d < 8.0 {
+                blend(
+                    canvas,
+                    x,
+                    y,
+                    (96, 78, 200),
+                    quantize((1.0 - d / 8.0) * 0.16),
+                );
             }
         }
     }
 
-    let color = (214, 216, 255);
-    for dy in -arm..=arm {
-        let w = match dy.abs() {
-            0..=1 => 2,
-            2..=4 => 1,
-            _ => 0,
-        };
-        for dx in -w..=w {
-            canvas.put(cx + dx, cy + dy, color);
-        }
+    // Тонкие оси и чуть более яркое ядро.
+    let color = (222, 224, 255);
+    for d in -arm..=arm {
+        canvas.put(cx + d, cy, color);
+        canvas.put(cx, cy + d, color);
     }
-    for dx in -arm..=arm {
-        let w = match dx.abs() {
-            0..=1 => 2,
-            2..=4 => 1,
-            _ => 0,
-        };
-        for dy in -w..=w {
-            canvas.put(cx + dx, cy + dy, color);
-        }
+    canvas.fill(cx - 1, cy - 1, cx + 1, cy + 1, (255, 255, 255));
+    for (dx, dy) in [(-2, -2), (2, -2), (-2, 2), (2, 2)] {
+        canvas.put(cx + dx, cy + dy, (204, 204, 255));
     }
-    // Яркое ядро и короткие диагональные лучи.
-    canvas.fill(cx - 1, cy - 1, cx + 2, cy + 2, (255, 255, 255));
+    // Короткие диагональные искры — звезда остаётся четырёхконечной.
     for (dx, dy) in [(-3, -3), (3, -3), (-3, 3), (3, 3)] {
-        canvas.put(cx + dx, cy + dy, (236, 236, 255));
+        canvas.put(cx + dx, cy + dy, (148, 142, 220));
     }
 }
 
-/// Рамка карточки: тёмный внешний контур и ровная внутренняя линия.
+/// Рамка карточки: ступенчатое свечение, основной контур и тонкая светлая
+/// линия внутри. Углы плавные по композиции, но остаются пиксельными.
 fn paint_card_border(canvas: &mut Canvas) {
     let (x0, y0, x1, y1) = CARD;
+
+    // Внешнее фиолетовое свечение: два пиксельных слоя вокруг карточки.
+    for y in HALO.1..HALO.3 {
+        for x in HALO.0..HALO.2 {
+            if in_card(x, y) || !in_round_rect(x, y, HALO, HALO_RADIUS) {
+                continue;
+            }
+            let inner = in_round_rect(x, y, expand(CARD, 1), CARD_RADIUS + 1);
+            canvas.put(x, y, if inner { HALO_INNER } else { HALO_OUTER });
+        }
+    }
 
     // Основная линия рамки.
     for y in y0..y1 {
@@ -916,8 +1014,7 @@ fn paint_card_border(canvas: &mut Canvas) {
         }
     }
 
-    // Внутренняя линия на расстоянии двух пикселей от края: одна ровная
-    // строка непрозрачного цвета, без наложений на декор.
+    // Тонкий светлый контур на расстоянии двух пикселей от края.
     let inset = (x0 + 2, y0 + 2, x1 - 2, y1 - 2);
     let inset_radius = (CARD_RADIUS - 2).max(1);
     for y in inset.1..inset.3 {
@@ -932,6 +1029,50 @@ fn paint_card_border(canvas: &mut Canvas) {
             if edge {
                 canvas.put(x, y, INNER_LINE);
             }
+        }
+    }
+}
+
+/// Общая панель транспорта: тёмная объёмная подложка со светящейся рамкой,
+/// которая немного выступает за нижний край карточки.
+fn paint_control_panel(canvas: &mut Canvas) {
+    let (x0, y0, x1, y1) = PANEL;
+
+    // Мягкая тень и фиолетовый ореол вокруг панели (только внутри карточки).
+    for y in y0 - 2..y1 {
+        for x in x0 - 2..x1 + 2 {
+            if in_rect(x, y, PANEL) || !in_round_rect(x, y, expand(PANEL, 2), PANEL_RADIUS + 2) {
+                continue;
+            }
+            if !in_card(x, y) {
+                continue;
+            }
+            if y >= y0 + 3 {
+                blend(canvas, x, y, (5, 4, 14), 0.32);
+            } else {
+                blend(canvas, x, y, PANEL_LINE, 0.10);
+            }
+        }
+    }
+
+    // Корпус с вертикальными полосами — без сглаженных градиентов.
+    for y in y0..y1 {
+        let t = (y - y0) as f32 / (y1 - y0 - 1) as f32;
+        let fill = mix(PANEL_TOP, PANEL_BOTTOM, t);
+        for x in x0..x1 {
+            if in_round_rect(x, y, PANEL, PANEL_RADIUS) {
+                canvas.put(x, y, fill);
+            }
+        }
+    }
+
+    // Светящаяся рамка и внутренняя кромка.
+    outline(canvas, PANEL, PANEL_RADIUS, PANEL_LINE);
+    outline_inset(canvas, PANEL, PANEL_RADIUS, 2, PANEL_INNER, 0.9);
+    // Верхний блик панели.
+    for x in x0 + 5..x1 - 5 {
+        if in_round_rect(x, y0 + 1, PANEL, PANEL_RADIUS) {
+            blend(canvas, x, y0 + 1, (190, 180, 255), 0.14);
         }
     }
 }
@@ -951,10 +1092,10 @@ fn paint_buttons(canvas: &mut Canvas, is_playing: bool, hovered: Option<u8>, pre
         };
 
         // Свечение: у центральной кнопки постоянное, у боковых — при наведении.
-        // Намеренно мягкое, чтобы не забивать карточку.
+        // Намеренно мягкое, чтобы не забивать панель.
         if is_play || hover {
             let glow = if is_play { PLAY_FILL } else { FRAME };
-            let strength = if is_play { 0.28 } else { 0.20 };
+            let strength = if is_play { 0.22 } else { 0.16 };
             for y in rect.1 - 2..rect.3 + 2 {
                 for x in rect.0 - 2..rect.2 + 2 {
                     if in_round_rect(x, y, rect, 3) {
@@ -1218,10 +1359,10 @@ fn star_forbidden(x: i32, y: i32) -> bool {
     if (34..=126).contains(&x) && (5..=36).contains(&y) {
         return true;
     }
-    if dist(x, y, 17, 20) < 13.0 {
+    if dist(x, y, 17, 20) < 11.0 {
         return true;
     }
-    if dist(x, y, PLANET_CX, PLANET_CY) < PLANET_R as f32 + 3.0 {
+    if dist(x, y, PLANET_CX, PLANET_CY) < PLANET_R as f32 + 4.0 {
         return true;
     }
     false
