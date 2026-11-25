@@ -22,6 +22,8 @@ mod playback;
 mod playlists;
 mod tray_panel;
 
+pub(crate) use tray_panel::{TrayPanel, TrayPanelState};
+
 // ---------- Космическая палитра ----------
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(0, 150, 255);
 /// Панель управления немного отделена от основного фона.
@@ -130,13 +132,8 @@ pub struct MusicPlayerApp {
     wake_ctx: Arc<Mutex<Option<egui::Context>>>,
     /// Запросы из трея (меню и клики по иконке), применяются в update() на UI-потоке.
     tray_requests: TrayRequests,
-    /// Показана ли компактная панель управления из трея.
-    show_tray_panel: bool,
-    /// Куда поставить панель (логические точки egui).
-    tray_panel_pos: egui::Pos2,
-    /// Панель уже получала фокус. Нужно, чтобы не закрыть её в первом кадре,
-    /// когда winit ещё не успел отдать фокус.
-    tray_panel_was_focused: bool,
+    /// Состояние компактной панели управления из трея, общее с её viewport'ом.
+    tray_panel: TrayPanel,
 
     /// Включено ли сворачивание в трей по крестику (настраивается пользователем).
     tray_enabled: bool,
@@ -203,6 +200,7 @@ impl MusicPlayerApp {
         wake_ctx: Arc<Mutex<Option<egui::Context>>>,
         window_icon: Option<egui::IconData>,
         menu_item_ids: Arc<Mutex<Option<TrayMenuIds>>>,
+        tray_panel: TrayPanel,
     ) -> Self {
         // Быстрая синхронная загрузка (крошечный JSON) — а вот сами треки
         // восстанавливаем асинхронно ниже: read_track() читает теги КАЖДОГО
@@ -220,6 +218,15 @@ impl MusicPlayerApp {
             .as_ref()
             .map(|saved| saved.normalized_playlists())
             .unwrap_or_else(|| (vec![Playlist::empty()], 0));
+
+        // Позицию панели трея берём из сохранения: если её таскали, расчёт
+        // по иконке больше не нужен.
+        if let Some(pos) = saved_state.as_ref().and_then(|saved| saved.tray_panel_pos)
+            && let Some(mut state) = lock_or_log!(tray_panel, "состояние панели трея")
+        {
+            state.pos = egui::pos2(pos[0], pos[1]);
+            state.moved = true;
+        }
 
         let mut app = Self {
             audio: AudioController::new(),
@@ -266,9 +273,7 @@ impl MusicPlayerApp {
             rename_focus_pending: false,
             wake_ctx,
             tray_requests,
-            show_tray_panel: false,
-            tray_panel_pos: egui::Pos2::ZERO,
-            tray_panel_was_focused: false,
+            tray_panel,
 
             tray_enabled: saved_state
                 .as_ref()
@@ -1656,6 +1661,12 @@ fn consume_key(
 }
 
 impl eframe::App for MusicPlayerApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Панель трея прозрачная и рисует только карточки. Главное окно
+        // закрашивает весь кадр своим фоном, поэтому альфа ему не мешает.
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
@@ -1728,8 +1739,7 @@ impl eframe::App for MusicPlayerApp {
         }
         // Двойной клик разворачивает окно и не должен оставлять панель висеть.
         if want_show {
-            self.show_tray_panel = false;
-            self.tray_panel_was_focused = false;
+            self.close_tray_panel();
         }
 
         // Крестик: состояние фиксируем сразу, до скрытия в трей или выхода.
@@ -1816,7 +1826,7 @@ impl eframe::App for MusicPlayerApp {
 
         // Меню и подсказка иконки обновляются только при реальном изменении
         // текста (сравнение внутри Tray::update_status).
-        self.sync_tray_status(&audio_state);
+        self.sync_tray_status(&ctx, &audio_state);
 
         // Горячие клавиши обрабатываем после авто-переключения трека,
         // но до отрисовки панелей: consume_key выкупает события, поэтому
@@ -1855,10 +1865,11 @@ impl eframe::App for MusicPlayerApp {
         let comet_active = pixel_comet_progress(now).is_some();
 
         // 16 мс — пока летит комета, 50 мс — обычная работа, 1 с — окно скрыто.
-        // Открытая панель трея — тоже «обычная работа», даже если главное
-        // окно спрятано: иначе кнопки и hover в ней обновлялись бы раз в секунду.
-        let repaint_delay = if self.show_tray_panel {
-            Duration::from_millis(50)
+        // Открытая панель трея — не повод крутить полный цикл на 20 FPS:
+        // наведение и нажатие сами будят окно, а смена трека запрашивает
+        // перерисовку панели напрямую. 200 мс — запас на обновление текста.
+        let repaint_delay = if self.tray_panel_open() {
+            Duration::from_millis(200)
         } else if !window_shown {
             Duration::from_secs(1)
         } else if comet_active {

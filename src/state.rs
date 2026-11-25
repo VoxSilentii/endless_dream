@@ -91,6 +91,10 @@ pub struct SavedState {
     /// Последняя папка, открытая в диалоге выбора файлов/папки.
     #[serde(default)]
     pub last_opened_dir: Option<PathBuf>,
+    /// Позиция панели трея на экране (логические точки egui), если её
+    /// перетаскивали мышью. `None` — панель ставится по иконке трея.
+    #[serde(default)]
+    pub tray_panel_pos: Option<[f32; 2]>,
 }
 
 impl SavedState {
@@ -389,6 +393,7 @@ mod tests {
             volume: 0.5,
             ui_scale: 1.25,
             last_opened_dir: Some(PathBuf::from("C:\\music")),
+            tray_panel_pos: Some([100.0, 200.0]),
         };
 
         assert!(save_state_to(&path, &state).is_ok());
@@ -402,6 +407,7 @@ mod tests {
         assert_eq!(loaded.volume, state.volume);
         assert_eq!(loaded.ui_scale, state.ui_scale);
         assert_eq!(loaded.last_opened_dir, state.last_opened_dir);
+        assert_eq!(loaded.tray_panel_pos, state.tray_panel_pos);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -418,6 +424,7 @@ mod tests {
             volume: 0.7,
             ui_scale: 1.0,
             last_opened_dir: None,
+            tray_panel_pos: None,
         };
 
         let (playlists, active) = state.normalized_playlists();
@@ -441,6 +448,7 @@ mod tests {
             volume: 0.7,
             ui_scale: 1.0,
             last_opened_dir: None,
+            tray_panel_pos: None,
         };
 
         assert_eq!(state.normalized_playlists().1, 0);
@@ -458,6 +466,7 @@ mod tests {
             volume: 0.7,
             ui_scale: 1.0,
             last_opened_dir: None,
+            tray_panel_pos: None,
         };
 
         let (playlists, active) = state.normalized_playlists();
@@ -482,6 +491,7 @@ mod tests {
             volume: 0.7,
             ui_scale: 1.0,
             last_opened_dir: None,
+            tray_panel_pos: None,
         };
 
         let (playlists, _) = state.normalized_playlists();

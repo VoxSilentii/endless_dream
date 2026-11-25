@@ -15,6 +15,8 @@ struct SavedSettings<'a> {
     volume: f32,
     ui_scale: f32,
     last_opened_dir: Option<&'a Path>,
+    /// Позиция панели трея, если её перетаскивали.
+    tray_panel_pos: Option<[f32; 2]>,
 }
 
 /// Собирает снимок для записи на диск.
@@ -64,6 +66,7 @@ fn snapshot_for_save(
         volume: settings.volume,
         ui_scale: settings.ui_scale,
         last_opened_dir: settings.last_opened_dir.map(Path::to_path_buf),
+        tray_panel_pos: settings.tray_panel_pos,
     })
 }
 
@@ -86,6 +89,10 @@ fn state_signature(snapshot: &SavedState) -> u64 {
     // Без этого смена только last_opened_dir не считалась изменением,
     // и save_state_if_changed() молча ничего не писал.
     snapshot.last_opened_dir.hash(&mut hasher);
+    snapshot
+        .tray_panel_pos
+        .map(|pos| pos.map(f32::to_bits))
+        .hash(&mut hasher);
     hasher.finish()
 }
 
@@ -103,6 +110,9 @@ impl MusicPlayerApp {
                 volume: self.volume,
                 ui_scale: self.ui_scale,
                 last_opened_dir: self.last_opened_dir.as_deref(),
+                tray_panel_pos: lock_or_log!(self.tray_panel, "состояние панели трея")
+                    .filter(|state| state.moved)
+                    .map(|state| [state.pos.x, state.pos.y]),
             },
         )
     }
@@ -165,6 +175,7 @@ mod tests {
             volume: 0.7,
             ui_scale: 1.0,
             last_opened_dir: None,
+            tray_panel_pos: None,
         }
     }
 

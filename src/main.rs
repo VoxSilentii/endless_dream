@@ -1,4 +1,4 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[macro_use]
 mod util;
@@ -134,7 +134,7 @@ impl Tray {
 }
 
 /// Кладёт команду в очередь UI-потока и будит egui.
-fn enqueue_tray_request(
+pub(crate) fn enqueue_tray_request(
     requests: &TrayRequests,
     wake_ctx: &Arc<Mutex<Option<egui::Context>>>,
     request: TrayRequest,
@@ -173,7 +173,7 @@ struct TrayClickState {
 }
 
 /// Возвращает сохранённый egui::Context.
-fn get_wake_ctx(wake_ctx: &Arc<Mutex<Option<egui::Context>>>) -> Option<egui::Context> {
+pub(crate) fn get_wake_ctx(wake_ctx: &Arc<Mutex<Option<egui::Context>>>) -> Option<egui::Context> {
     lock_or_log!(wake_ctx, "wake_ctx").and_then(|guard| guard.as_ref().cloned())
 }
 
@@ -540,6 +540,17 @@ fn spawn_show_signal_listener(
 }
 
 fn main() -> eframe::Result<()> {
+    // Паника в GUI-процессе иначе остаётся только кодом возврата 101:
+    // stderr у windows_subsystem-сборки никто не видит. Дублируем её
+    // с бэктрейсом в файл, чтобы сбой можно было разобрать постфактум.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let text = format!("{info}\n\n{backtrace}\n");
+        let path = std::env::temp_dir().join("endless_dream_panic.log");
+        let _ = std::fs::write(path, text);
+        default_hook(info);
+    }));
     // Single-instance lock: второй запуск не создаёт ещё одно окно/трей,
     // а просто разворачивает уже работающий экземпляр.
     #[cfg(target_os = "windows")]
@@ -566,6 +577,8 @@ fn main() -> eframe::Result<()> {
     // Запросы из трея (меню и клики по иконке) копятся здесь и применяются
     // на UI-потоке в update(). Системные обработчики аудио не трогают.
     let tray_requests: TrayRequests = Arc::new(Mutex::new(Vec::new()));
+    // Состояние компактной панели из трея делят UI-поток и её viewport.
+    let tray_panel: ui::TrayPanel = Arc::new(Mutex::new(ui::TrayPanelState::default()));
 
     // Слушаем сигнал от второго запуска exe (см. signal_existing_instance_to_show)
     // и показываем окно тем же путём, что и клик по трею — через tray_requests,
@@ -730,7 +743,12 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1100.0, 700.0])
         .with_min_inner_size([600.0, 400.0])
-        .with_title("Endless Dream");
+        .with_title("Endless Dream")
+        // Прозрачность нужна панели трея (её окно — deferred-viewport).
+        // GL-конфиг с альфа-каналом выбирается один раз по этому флагу,
+        // поэтому он стоит на корневом окне; само главное окно закрашено
+        // фоном целиком, так что визуально ничего не меняется.
+        .with_transparent(true);
 
     // Иконка окна/панели задач. Если файл недоступен — просто стартуем с
     // системной иконкой, это не ошибка.
@@ -842,6 +860,7 @@ fn main() -> eframe::Result<()> {
                 Arc::clone(&wake_ctx),
                 window_icon,
                 Arc::clone(&menu_item_ids),
+                Arc::clone(&tray_panel),
             )))
         }),
     )
