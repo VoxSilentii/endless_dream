@@ -177,52 +177,50 @@ impl MusicPlayerApp {
         ui.visuals_mut().selection.bg_fill = SELECTED_BG;
         ui.visuals_mut().selection.stroke = egui::Stroke::NONE;
 
-        egui::ScrollArea::vertical()
-            .id_salt("playlist_list")
-            .max_height(150.0 * scale)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0 * scale;
-                for (index, playlist) in self.playlists.iter().enumerate() {
-                    let selected = index == self.active_playlist;
-                    // У активного списка живые треки точнее сохранённых путей:
-                    // недоступные файлы входят в общий счётчик.
-                    let count = if selected {
-                        self.tracks.len() + self.missing_playlist_paths.len()
-                    } else {
-                        playlist.track_paths.len()
-                    };
-                    let label = format!("{}  ({count})", playlist.name);
-                    let text_color = if selected {
-                        super::PRIMARY_TEXT
-                    } else {
-                        super::MUTED_TEXT
-                    };
+        // Список рисуется без собственной прокрутки: внешняя прокрутка
+        // сайдбара (см. render_sidebar) уже ограничивает высоту, а шестерёнка
+        // закреплена вне её. Так вложенные scroll-области не конфликтуют.
+        ui.spacing_mut().item_spacing.y = 2.0 * scale;
+        for (index, playlist) in self.playlists.iter().enumerate() {
+            let selected = index == self.active_playlist;
+            // У активного списка живые треки точнее сохранённых путей:
+            // недоступные файлы входят в общий счётчик.
+            let count = if selected {
+                self.tracks.len() + self.missing_playlist_paths.len()
+            } else {
+                playlist.track_paths.len()
+            };
+            let label = format!("{}  ({count})", playlist.name);
+            let text_color = if selected {
+                super::PRIMARY_TEXT
+            } else {
+                super::MUTED_TEXT
+            };
 
-                    let response = ui.add_enabled(
-                        !locked,
-                        egui::Button::selectable(
-                            selected,
-                            egui::RichText::new(label)
-                                .size(15.0 * scale)
-                                .color(text_color),
-                        ),
-                    );
-                    if response.clicked() {
-                        switch_to = Some(index);
-                    }
-                    response.context_menu(|ui| {
-                        if ui.button("Переименовать").clicked() {
-                            rename_index = Some(index);
-                            ui.close();
-                        }
-                        if ui.button("Удалить плейлист").clicked() {
-                            delete_index = Some(index);
-                            ui.close();
-                        }
-                    });
+            let response = ui.add_enabled(
+                !locked,
+                egui::Button::selectable(
+                    selected,
+                    egui::RichText::new(label)
+                        .size(14.0 * scale)
+                        .color(text_color),
+                )
+                .truncate(),
+            );
+            if response.clicked() {
+                switch_to = Some(index);
+            }
+            response.context_menu(|ui| {
+                if ui.button("Переименовать").clicked() {
+                    rename_index = Some(index);
+                    ui.close();
+                }
+                if ui.button("Удалить плейлист").clicked() {
+                    delete_index = Some(index);
+                    ui.close();
                 }
             });
+        }
 
         ui.visuals_mut().selection = previous_selection;
 
@@ -302,7 +300,7 @@ impl MusicPlayerApp {
             return;
         }
 
-        let scale = self.ui_scale.clamp(0.5, 2.0);
+        let scale = self.ui_scale().clamp(0.5, 2.0);
         let mut commit = false;
         let mut cancel = false;
         let mut open = true;

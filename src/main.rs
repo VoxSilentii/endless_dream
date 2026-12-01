@@ -46,6 +46,8 @@ pub(crate) enum TrayRequest {
     PlayPause,
     Next,
     Prev,
+    /// Изменить громкость из компактной панели (0.0..=1.0).
+    SetVolume(f32),
     /// Показать компактную панель рядом с иконкой трея.
     /// Координаты — физические пиксели из события клика.
     ShowPanel {
@@ -705,8 +707,8 @@ fn main() -> eframe::Result<()> {
     }));
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1100.0, 700.0])
-        .with_min_inner_size([600.0, 400.0])
+        .with_inner_size([1280.0, 720.0])
+        .with_min_inner_size([800.0, 600.0])
         .with_title("Endless Dream")
         // Прозрачность нужна панели трея (её окно — deferred-viewport).
         // GL-конфиг с альфа-каналом выбирается один раз по этому флагу,
@@ -751,17 +753,27 @@ fn main() -> eframe::Result<()> {
             // Tooltip: фон + рамка + цвет текста.
             // Frame::popup берёт extreme_bg_color для фона и window_stroke
             // для рамки, а НЕ window_fill (это для обычных окон).
-            style.visuals.extreme_bg_color = egui::Color32::from_rgb(10, 10, 15); // SIDEBAR_BG
+            style.visuals.extreme_bg_color = egui::Color32::from_rgb(16, 19, 43); // SURFACE
             style.visuals.window_stroke =
-                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(35, 43, 65)); // BORDER
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 38, 80)); // BORDER
             style.visuals.widgets.noninteractive.fg_stroke.color =
-                egui::Color32::from_rgb(225, 235, 250); // PRIMARY_TEXT
-            style.visuals.panel_fill = egui::Color32::from_rgb(37, 37, 38);
+                egui::Color32::from_rgb(226, 220, 255); // PRIMARY_TEXT
+            style.visuals.panel_fill = egui::Color32::from_rgb(8, 9, 29); // BG
 
-            style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(45, 45, 45);
-            style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(60, 60, 60);
-            style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(70, 70, 70);
-            style.visuals.selection.bg_fill = egui::Color32::from_rgb(86, 156, 214);
+            style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(23, 26, 54);
+            style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(44, 36, 92);
+            style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(52, 40, 112);
+            style.visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(23, 26, 54);
+            style.visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(44, 36, 92);
+            style.visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(52, 40, 112);
+            style.visuals.selection.bg_fill = egui::Color32::from_rgb(52, 40, 112);
+            style.visuals.selection.stroke =
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(165, 139, 255));
+            // Пиксельная геометрия: только лёгкое ступенчатое скругление.
+            style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(3);
+            style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(3);
+            style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(3);
+            style.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(3);
 
             // Убираем I-beam курсор при наведении на лейблы.
             style.interaction.selectable_labels = false;

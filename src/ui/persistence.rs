@@ -108,7 +108,7 @@ impl MusicPlayerApp {
             SavedSettings {
                 tray_enabled: self.tray_enabled,
                 volume: self.volume,
-                ui_scale: self.ui_scale,
+                ui_scale: self.ui_scale(),
                 last_opened_dir: self.last_opened_dir.as_deref(),
                 tray_panel_pos: lock_or_log!(self.tray_panel, "состояние панели трея")
                     .filter(|state| state.moved)

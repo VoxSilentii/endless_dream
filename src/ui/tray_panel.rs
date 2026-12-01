@@ -8,8 +8,8 @@
 //! тот же `egui::Context`, та же очередь `TrayRequest`, никакой синхронизации
 //! между процессами.
 //!
-//! Вся графика (фон, туманности, планета с кольцами, звёзды, рамка и кнопки)
-//! рисуется в маленький пиксельный буфер 160×64 и показывается текстурой с
+//! Вся графика (фон, звёзды, планета, рамка и кнопки) рисуется
+//! в компактный пиксельный буфер 192×69 и показывается текстурой с
 //! `TextureOptions::NEAREST` — то есть честными квадратными пикселями без
 //! сглаживания. Буфер пересобирается только при смене состояния
 //! (play/pause, наведение, нажатие), а не каждый кадр.
@@ -21,7 +21,7 @@
 //! двигает система — поэтому перетаскивание не дёргается.
 
 use super::MusicPlayerApp;
-use crate::audio::AudioState;
+use crate::audio::{AudioCommand, AudioState};
 use crate::{TrayRequest, TrayRequests, enqueue_tray_request, get_wake_ctx};
 use eframe::egui;
 use std::sync::{Arc, Mutex};
@@ -30,38 +30,43 @@ use std::sync::{Arc, Mutex};
 // Тема: размеры (в пикселях арта) и палитра
 // ============================================================
 
-/// Каждый пиксель арта = 2 логических точки. Панель 160×64 арт-пикселей
-/// даёт компактные 320×128 логических точек.
+/// 192×69 даёт пропорции около 2.78:1, как в выбранном референсе.
+/// Каждый пиксель арта выводится в 2 логических точки.
 const ART_SCALE: f32 = 2.0;
-const ART_W: usize = 160;
-const ART_H: usize = 64;
+const ART_W: usize = 192;
+const ART_H: usize = 69;
 
-/// Карточка чуть отступает от краёв окна, чтобы область окна можно было
-/// обрезать точно по её ступенчатому контуру без срезанных пикселей.
-const CARD: (i32, i32, i32, i32) = (3, 3, 157, 59);
-const CARD_RADIUS: i32 = 6;
+/// Основная широкая карточка. Правая часть планеты рисуется ВНУТРИ этой
+/// области и обрезается по её скруглённому контуру.
+const CARD: (i32, i32, i32, i32) = (4, 4, 188, 53);
+const CARD_RADIUS: i32 = 11;
 
-/// Внешний контур свечения: окно обрезается по нему вместе с карточкой,
-/// поэтому ступенчатый ореол вокруг рамки виден целиком.
-const HALO: (i32, i32, i32, i32) = (1, 1, 159, 61);
-const HALO_RADIUS: i32 = 8;
+/// Внешний силуэт свечения основной панели.
+const HALO: (i32, i32, i32, i32) = (1, 1, 191, 56);
+const HALO_RADIUS: i32 = 14;
 
-/// Общая панель транспорта: стоит на карточке и немного выступает за её
-/// нижнюю границу, до самого края окна.
-const PANEL: (i32, i32, i32, i32) = (44, 38, 116, 62);
-const PANEL_RADIUS: i32 = 5;
+/// Нижняя панель управления — широкая скруглённая капсула, слегка
+/// выступающая из нижней границы основной карточки.
+const PLATE: (i32, i32, i32, i32) = (49, 40, 139, 68);
+const PLATE_RADIUS: i32 = 9;
 
-const PREV: (i32, i32, i32, i32) = (48, 41, 66, 59);
-const PLAY: (i32, i32, i32, i32) = (71, 41, 89, 59);
-const NEXT: (i32, i32, i32, i32) = (94, 41, 112, 59);
+/// Кнопки имеют отдельные квадратные корпуса; центральная чуть крупнее.
+const PREV: (i32, i32, i32, i32) = (54, 43, 76, 64);
+const PLAY: (i32, i32, i32, i32) = (82, 42, 107, 65);
+const NEXT: (i32, i32, i32, i32) = (113, 43, 135, 64);
 
-/// Планета примерно на четверть меньше прежней, прижата к правому краю и
-/// частично уходит за внутренний контур.
-const PLANET_CX: i32 = 152;
-const PLANET_CY: i32 = 24;
-const PLANET_R: i32 = 20;
-const RING_RX: f32 = 27.0;
-const RING_RY: f32 = 7.0;
+/// Compact volume slider in the lower-left free area of the main card.
+const VOLUME_HIT: (i32, i32, i32, i32) = (17, 40, 46, 53);
+
+/// Пиксельная дорожка ползунка громкости: left, top, right.
+const VOLUME_TRACK: (i32, i32, i32) = (19, 46, 43);
+
+/// Большая луна сдвинута к правому краю: внутри карточки видно только
+/// левую часть диска (примерно 55%), остальное обрезается скруглённой
+/// формой основной панели; отдельного выступа окна нет.
+const PLANET_CX: i32 = 184;
+const PLANET_CY: i32 = 29;
+const PLANET_R: i32 = 34;
 
 const PANEL_WIDTH: f32 = ART_W as f32 * ART_SCALE;
 const PANEL_HEIGHT: f32 = ART_H as f32 * ART_SCALE;
@@ -69,59 +74,45 @@ const PANEL_GAP: f32 = 4.0;
 
 type Rgb = (u8, u8, u8);
 
-// Фон: четыре оттенка, между которыми переход рисуется пиксельным
-// дизерингом (без сглаженных градиентов).
-const BG_STOPS: [Rgb; 4] = [(7, 8, 21), (9, 10, 30), (12, 12, 42), (16, 14, 54)];
-const NEBULA_PURPLE: Rgb = (72, 50, 158);
-const NEBULA_BLUE: Rgb = (34, 52, 140);
-const NEBULA_INDIGO: Rgb = (30, 26, 78);
+// Точная холодная палитра понравившегося варианта: Midnight Indigo + Lavender.
+const BG_TOP: Rgb = (12, 14, 33);
+const BG_MID: Rgb = (10, 12, 29);
+const BG_BOTTOM: Rgb = (7, 8, 20);
+const GLOW_VIOLET: Rgb = (37, 35, 91);
 
-/// Матрица Байера 4×4 для ступенчатых переходов и мягких теней планеты.
-const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+// Рамка: тонкая лавандовая линия и мягкое внешнее свечение.
+const OUTER_LINE: Rgb = (45, 43, 111);
+const INNER_LINE: Rgb = (111, 105, 218);
+const INNER_LINE_BRIGHT: Rgb = (145, 139, 244);
+const INNER_LINE_DIM: Rgb = (74, 70, 165);
+const CORNER_GLOW: Rgb = (194, 190, 255);
 
-// Рамка.
-const HALO_INNER: Rgb = (54, 40, 120);
-const HALO_OUTER: Rgb = (22, 17, 52);
-const FRAME: Rgb = (122, 122, 232);
-const FRAME_LIGHT: Rgb = (170, 164, 255);
-/// Внутренний светлый контур: непрозрачный ровный цвет, чтобы линия не
-/// меняла оттенок поверх туманностей и звёзд.
-const INNER_LINE: Rgb = (92, 88, 172);
-
-// Планета: несколько оттенков фиолетового, тёмные «моря» и кратеры.
-const PLANET_SHADES: [Rgb; 5] = [
-    (20, 17, 44),
-    (34, 28, 76),
-    (52, 42, 108),
-    (86, 74, 172),
-    (128, 114, 220),
-];
-const PLANET_SEA: Rgb = (13, 11, 32);
-const PLANET_RIM: Rgb = (178, 168, 255);
-const RING_MAIN: Rgb = (122, 112, 214);
-const RING_LIGHT: Rgb = (188, 180, 255);
-const RING_DARK: Rgb = (60, 52, 126);
+// Цвета поверхности заданы локальной семиступенчатой палитрой в paint_planet().
 
 // Панель транспорта.
-const PANEL_TOP: Rgb = (17, 16, 41);
-const PANEL_BOTTOM: Rgb = (7, 7, 18);
-const PANEL_LINE: Rgb = (116, 108, 212);
-const PANEL_INNER: Rgb = (44, 40, 96);
+const PLATE_TOP: Rgb = (22, 23, 57);
+const PLATE_BOTTOM: Rgb = (9, 10, 27);
+const PLATE_EDGE: Rgb = (82, 77, 181);
+const PLATE_HI: Rgb = (139, 132, 239);
 
 // Кнопки.
-const BTN_FILL: Rgb = (36, 37, 84);
-const BTN_FILL_HOVER: Rgb = (58, 54, 124);
-const BTN_FILL_DOWN: Rgb = (26, 26, 60);
-const BTN_LINE: Rgb = (118, 116, 202);
-const PLAY_FILL: Rgb = (108, 90, 244);
-const PLAY_FILL_HOVER: Rgb = (132, 116, 255);
-const PLAY_FILL_DOWN: Rgb = (84, 70, 200);
-const PLAY_LINE: Rgb = (188, 178, 255);
-const ICON_WHITE: Rgb = (242, 244, 255);
+const BTN_FILL: Rgb = (37, 39, 99);
+const BTN_FILL_HOVER: Rgb = (54, 54, 133);
+const BTN_FILL_DOWN: Rgb = (23, 24, 66);
+const BTN_LINE: Rgb = (83, 83, 178);
+const BTN_LINE_HOVER: Rgb = (129, 123, 231);
+const PLAY_FILL_TOP: Rgb = (83, 79, 190);
+const PLAY_FILL_BOTTOM: Rgb = (105, 99, 221);
+const PLAY_FILL_HOVER_TOP: Rgb = (111, 104, 225);
+const PLAY_FILL_HOVER_BOTTOM: Rgb = (143, 136, 246);
+const PLAY_FILL_DOWN: Rgb = (58, 54, 151);
+const PLAY_LINE: Rgb = (190, 185, 255);
+const ICON_WHITE: Rgb = (247, 246, 255);
+const ICON_SOFT: Rgb = (211, 208, 255);
 
 // Текст.
-const TEXT_STYLE: egui::Color32 = egui::Color32::from_rgb(242, 240, 255);
-const ARTIST_STYLE: egui::Color32 = egui::Color32::from_rgb(119, 125, 175);
+const TEXT_STYLE: egui::Color32 = egui::Color32::from_rgb(245, 244, 250);
+const ARTIST_STYLE: egui::Color32 = egui::Color32::from_rgb(119, 123, 177);
 
 // ============================================================
 // Состояние
@@ -149,6 +140,12 @@ pub(crate) struct TrayPanelState {
     pub title: String,
     pub artist: String,
     pub is_playing: bool,
+    /// Текущая громкость (0.0..=1.0), синхронизируется с главным окном.
+    pub volume: f32,
+    /// Канал аудиопотока. Панель применяет громкость напрямую, не дожидаясь
+    /// пробуждения главного окна: иначе при перетаскивании ползунка звук
+    /// менялся бы только после отпускания.
+    pub(crate) audio: Option<std::sync::mpsc::Sender<AudioCommand>>,
     /// Готовая пиксельная текстура панели и ключ состояния, для которого она
     /// собрана. Пересобирается только при смене ключа.
     texture: Option<egui::TextureHandle>,
@@ -249,11 +246,13 @@ impl MusicPlayerApp {
             && state.open
             && (state.is_playing != audio_state.is_playing
                 || state.title != title
-                || state.artist != artist)
+                || state.artist != artist
+                || (state.volume - self.volume).abs() > 0.001)
         {
             state.is_playing = audio_state.is_playing;
             state.title = title;
             state.artist = artist;
+            state.volume = self.volume.clamp(0.0, 1.0);
             // Текст и иконка Play/Pause живут в текстуре и в тексте панели:
             // просим её перерисоваться, когда данные действительно изменились.
             ctx.request_repaint_of(Self::tray_panel_id());
@@ -346,7 +345,7 @@ fn draw_tray_panel(
     let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let close_requested = ctx.input(|i| i.viewport().close_requested());
 
-    let (is_playing, title, artist, closed) = {
+    let (is_playing, title, artist, volume, closed) = {
         let Some(mut state) = lock_or_log!(panel, "состояние панели трея")
         else {
             return;
@@ -380,6 +379,7 @@ fn draw_tray_panel(
             state.is_playing,
             state.title.clone(),
             state.artist.clone(),
+            state.volume.clamp(0.0, 1.0),
             close,
         )
     };
@@ -469,6 +469,27 @@ fn draw_tray_panel(
     }
 
     paint_text(ui, &title, &artist);
+    let (_volume_response, requested_volume) = volume_control(ui);
+    let volume = if let Some(new_volume) = requested_volume {
+        // Двигаем ползунок локально в этом же кадре и сразу применяем звук.
+        // Главное окно во время перетаскивания может не успевать обрабатывать
+        // очередь запросов, из-за чего громкость менялась бы только после
+        // отпускания ползунка.
+        if let Some(mut state) = lock_or_log!(panel, "состояние панели трея") {
+            state.volume = new_volume;
+            if let Some(audio) = state.audio.as_ref() {
+                let _ = audio.send(AudioCommand::SetVolume(new_volume));
+            }
+        }
+        ctx.request_repaint();
+        // Запрос всё равно нужен: он синхронизирует громкость главного окна
+        // (слайдер, сохранение состояния).
+        enqueue_tray_request(requests, wake, TrayRequest::SetVolume(new_volume));
+        new_volume
+    } else {
+        volume
+    };
+    paint_volume_overlay(ui, volume);
 
     for response in [&prev, &play, &next] {
         if response.hovered() {
@@ -487,12 +508,117 @@ fn draw_tray_panel(
     }
 }
 
+/// Зона взаимодействия с громкостью. Сам ползунок рисуется пиксельно
+/// отдельным дешёвым оверлеем, а тут остаётся только невидимая область
+/// клика/перетаскивания. Значение хранится в главном приложении: viewport
+/// отправляет запрос, а не обращается к аудиодвижку напрямую.
+fn volume_control(ui: &mut egui::Ui) -> (egui::Response, Option<f32>) {
+    let hit_rect = art_rect(VOLUME_HIT);
+    let response = ui.interact(
+        hit_rect,
+        egui::Id::new("tray_panel_volume"),
+        egui::Sense::click_and_drag(),
+    );
+
+    if response.hovered() || response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let response = response.on_hover_text("Громкость — перетащите ползунок");
+
+    // Геометрия дорожки в пикселях арта — та же, что у нарисованного ползунка.
+    let (track_left, track_right) = (VOLUME_TRACK.0 as f32, VOLUME_TRACK.2 as f32);
+    let requested_volume = if (response.clicked() || response.dragged())
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        let origin = ui.max_rect().min;
+        let left = origin.x + track_left * ART_SCALE;
+        let width = (track_right - track_left) * ART_SCALE;
+        Some(((pointer.x - left) / width.max(1.0)).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+    (response, requested_volume)
+}
+
+/// Пиксельный ползунок громкости в свободном нижнем левом углу карточки.
+/// Статичная часть (динамик, волна, дорожка) живёт в текстуре, а заполнение
+/// и бегунок рисуются поверх неё прямоугольниками по сетке арта. Так
+/// перетаскивание не пересобирает текстуру и не лагает.
+fn paint_volume_overlay(ui: &egui::Ui, volume: f32) {
+    let origin = ui.max_rect().min;
+    let p = |x: f32, y: f32| egui::pos2(origin.x + x * ART_SCALE, origin.y + y * ART_SCALE);
+    let painter = ui.painter();
+    let (left, top, right) = VOLUME_TRACK;
+    let value = volume.clamp(0.0, 1.0);
+    let filled = left + ((right - left) as f32 * value).round() as i32;
+
+    // Заполнение дорожки.
+    painter.rect_filled(
+        egui::Rect::from_min_max(
+            p(left as f32, top as f32),
+            p((filled + 1) as f32, (top + 2) as f32),
+        ),
+        0.0,
+        egui::Color32::from_rgb(133, 124, 235),
+    );
+
+    // Бегунок: 2 пикселя в ширину и 7 в высоту, чуть темнее снизу.
+    let thumb_x = filled as f32;
+    painter.rect_filled(
+        egui::Rect::from_min_max(p(thumb_x, 44.0), p(thumb_x + 2.0, 49.0)),
+        0.0,
+        egui::Color32::from_rgb(211, 208, 255),
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_max(p(thumb_x, 49.0), p(thumb_x + 2.0, 51.0)),
+        0.0,
+        egui::Color32::from_rgb(160, 154, 240),
+    );
+}
+
+/// Статичная пиксельная часть регулятора: динамик и незаполненная дорожка.
+fn paint_volume_art(canvas: &mut Canvas) {
+    let icon = (211, 208, 255);
+    let icon_dim = (139, 133, 226);
+
+    // Корпус динамика.
+    for y in 46..=48 {
+        for x in 9..=10 {
+            canvas.put(x, y, icon);
+        }
+    }
+    // Ступенчатый раструб.
+    for (x0, x1, y) in [
+        (10, 12, 45),
+        (10, 13, 46),
+        (10, 14, 47),
+        (10, 13, 48),
+        (10, 12, 49),
+    ] {
+        for x in x0..=x1 {
+            canvas.put(x, y, icon);
+        }
+    }
+    // Звуковая волна.
+    canvas.put(15, 46, icon_dim);
+    canvas.put(16, 47, icon_dim);
+    canvas.put(15, 48, icon_dim);
+
+    // Незаполненная дорожка.
+    let (left, right) = (VOLUME_TRACK.0, VOLUME_TRACK.2);
+    let top = VOLUME_TRACK.1;
+    for y in top..=top + 1 {
+        for x in left..=right {
+            canvas.put(x, y, (37, 38, 86));
+        }
+    }
+}
+
 /// Обрезает окно панели по ступенчатому контуру карточки.
 ///
 /// Альфа окна на Windows композитится не всегда, поэтому прозрачный фон по
-/// углам превращался бы в чёрные квадраты. Регион окна строится из тех же
-/// `in_card`-пикселей, что и арт, — окно повторяет край карточки один в один
-/// и не принимает клики мимо неё.
+/// углам превращался бы в чёрные квадраты. Регион строится по силуэту внешнего
+/// свечения основной карточки и нижнего дока; планета остаётся внутри карточки.
 ///
 /// Возвращает `true`, когда окно найдено и регион применён.
 #[cfg(target_os = "windows")]
@@ -503,7 +629,10 @@ fn shape_panel_window(ctx: &egui::Context) -> bool {
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId,
+        EnumWindows, GWL_STYLE, GetClientRect, GetWindowLongW, GetWindowTextW,
+        GetWindowThreadProcessId, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+        WS_SYSMENU, WS_THICKFRAME,
     };
 
     struct Finder {
@@ -512,18 +641,26 @@ fn shape_panel_window(ctx: &egui::Context) -> bool {
         found: HWND,
     }
 
-    /// Ширина видимой области окна в строке `y` (в пикселях арта):
-    /// карточка со свечением плюс выступающая панель транспорта.
-    fn row_span(y: i32) -> Option<(i32, i32)> {
-        let mut lo = None;
-        let mut hi = None;
+    /// Непрерывные отрезки силуэта в строке `y`: основная карточка с ореолом
+    /// и нижняя панель. Планета не добавляет отдельный выступ — она клипуется
+    /// по основной карточке.
+    fn row_runs(y: i32, out: &mut Vec<(i32, i32)>) {
+        out.clear();
+        let mut start = None;
         for x in 0..ART_W as i32 {
-            if in_round_rect(x, y, HALO, HALO_RADIUS) || in_round_rect(x, y, PANEL, PANEL_RADIUS) {
-                lo.get_or_insert(x);
-                hi = Some(x);
+            let on = in_round_rect(x, y, HALO, HALO_RADIUS) || in_plate_expanded(x, y, 2);
+            match (on, start) {
+                (true, None) => start = Some(x),
+                (false, Some(lo)) => {
+                    out.push((lo, x - 1));
+                    start = None;
+                }
+                _ => {}
             }
         }
-        lo.zip(hi)
+        if let Some(lo) = start {
+            out.push((lo, ART_W as i32 - 1));
+        }
     }
 
     unsafe extern "system" fn find_panel(hwnd: HWND, lparam: LPARAM) -> i32 {
@@ -568,35 +705,54 @@ fn shape_panel_window(ctx: &egui::Context) -> bool {
         return false;
     }
 
+    // На части конфигураций eframe всё равно создаёт окно со стандартной
+    // рамкой. Снимаем заголовок и кнопки напрямую через Win32, чтобы панель
+    // из трея всегда оставалась без хрома.
+    unsafe {
+        let style = GetWindowLongW(finder.found, GWL_STYLE) as u32;
+        let borderless =
+            style & !(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
+        if borderless != style {
+            SetWindowLongW(finder.found, GWL_STYLE, borderless as i32);
+            SetWindowPos(
+                finder.found,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     let scale = expected_width as f32 / ART_W as f32;
     let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
     if region.is_null() {
         return false;
     }
 
-    // Соседние строки с одинаковой шириной склеиваем в один прямоугольник —
-    // регион получается из десятка прямоугольников, а не из сотни.
-    let mut run_start = 0;
-    let mut run_span = row_span(0);
-    for y in 1..=ART_H as i32 {
-        let span = if y < ART_H as i32 { row_span(y) } else { None };
-        if span != run_span {
-            if let Some((lo, hi)) = run_span {
-                let row = unsafe {
-                    CreateRectRgn(
-                        (lo as f32 * scale).floor() as i32,
-                        (run_start as f32 * scale).floor() as i32,
-                        ((hi + 1) as f32 * scale).ceil() as i32,
-                        (y as f32 * scale).ceil() as i32,
-                    )
-                };
-                if !row.is_null() {
-                    unsafe { CombineRgn(region, region, row, RGN_OR) };
-                    unsafe { DeleteObject(row) };
-                }
+    // Каждый непрерывный отрезок каждой строки — отдельный прямоугольник.
+    // Так панель и планета остаются отдельными островами, а прозрачные
+    // промежутки между ними не попадают в окно.
+    let mut runs = Vec::new();
+    for y in 0..ART_H as i32 {
+        row_runs(y, &mut runs);
+        let top = (y as f32 * scale).floor() as i32;
+        let bottom = ((y + 1) as f32 * scale).ceil() as i32;
+        for (lo, hi) in runs.iter().copied() {
+            let row = unsafe {
+                CreateRectRgn(
+                    (lo as f32 * scale).floor() as i32,
+                    top,
+                    ((hi + 1) as f32 * scale).ceil() as i32,
+                    bottom,
+                )
+            };
+            if !row.is_null() {
+                unsafe { CombineRgn(region, region, row, RGN_OR) };
+                unsafe { DeleteObject(row) };
             }
-            run_span = span;
-            run_start = y;
         }
     }
 
@@ -618,17 +774,19 @@ fn shape_panel_window(_ctx: &egui::Context) -> bool {
 /// Текст — обычный моноширинный egui-шрифт; длинные названия обрезаются
 /// многоточием. Координаты пересчитываются из пиксельной сетки арта.
 fn paint_text(ui: &mut egui::Ui, title: &str, artist: &str) {
+    // Текст стоит между звездой и планетой. Ширина рассчитана так, чтобы
+    // длинные названия аккуратно обрезались до области перед планетой.
     let title_rect = egui::Rect::from_min_size(
-        egui::pos2(38.0 * ART_SCALE, 9.0 * ART_SCALE),
-        egui::vec2(84.0 * ART_SCALE, 13.0 * ART_SCALE),
+        egui::pos2(46.0 * ART_SCALE, 13.5 * ART_SCALE),
+        egui::vec2(101.0 * ART_SCALE, 12.5 * ART_SCALE),
     );
     // Мягкая фиолетовая тень: текст не теряется на звёздах.
     ui.put(
         title_rect.translate(egui::vec2(0.0, 1.0)),
         egui::Label::new(
             egui::RichText::new(title)
-                .font(egui::FontId::monospace(15.0))
-                .color(egui::Color32::from_rgba_unmultiplied(120, 100, 255, 90)),
+                .font(egui::FontId::monospace(18.0))
+                .color(egui::Color32::from_rgba_unmultiplied(59, 58, 139, 140)),
         )
         .truncate(),
     );
@@ -636,7 +794,7 @@ fn paint_text(ui: &mut egui::Ui, title: &str, artist: &str) {
         title_rect,
         egui::Label::new(
             egui::RichText::new(title)
-                .font(egui::FontId::monospace(15.0))
+                .font(egui::FontId::monospace(18.0))
                 .color(TEXT_STYLE),
         )
         .truncate(),
@@ -644,8 +802,8 @@ fn paint_text(ui: &mut egui::Ui, title: &str, artist: &str) {
 
     if !artist.is_empty() {
         let artist_rect = egui::Rect::from_min_size(
-            egui::pos2(39.0 * ART_SCALE, 23.0 * ART_SCALE),
-            egui::vec2(82.0 * ART_SCALE, 9.0 * ART_SCALE),
+            egui::pos2(46.0 * ART_SCALE, 26.5 * ART_SCALE),
+            egui::vec2(103.0 * ART_SCALE, 8.5 * ART_SCALE),
         );
         ui.put(
             artist_rect,
@@ -706,298 +864,364 @@ fn ensure_texture(
 
 fn render_art(is_playing: bool, hovered: Option<u8>, pressed: Option<u8>) -> egui::ColorImage {
     let mut canvas = Canvas::new(ART_W, ART_H);
+
+    // Порядок важен: космос и планета находятся под рамкой, а нижняя
+    // панель управления перекрывает нижнюю линию основной карточки.
     paint_background(&mut canvas);
-    paint_stars(&mut canvas);
     paint_planet(&mut canvas);
+    paint_stars(&mut canvas);
     paint_large_star(&mut canvas);
     paint_stars_foreground(&mut canvas);
+    paint_horizon_line(&mut canvas);
+    paint_volume_art(&mut canvas);
     paint_card_border(&mut canvas);
     paint_control_panel(&mut canvas);
     paint_buttons(&mut canvas, is_playing, hovered, pressed);
+
     egui::ColorImage::new([ART_W, ART_H], canvas.px)
 }
 
-/// Тёмный космический фон: пиксельный дизеринг вместо размытого градиента,
-/// две туманности и едва заметная индиговая дымка сверху.
+/// Чистая тёмная поверхность с очень слабой индиго-подсветкой справа.
+/// Фон намеренно без шума, случайных точек и дизеринга.
 fn paint_background(canvas: &mut Canvas) {
     let (x0, y0, x1, y1) = CARD;
     for y in y0..y1 {
-        let t = (y - y0) as f32 / (y1 - y0 - 1) as f32;
+        let t = (y - y0) as f32 / (y1 - y0 - 1).max(1) as f32;
+        let base = if t < 0.58 {
+            mix(BG_TOP, BG_MID, t / 0.58)
+        } else {
+            mix(BG_MID, BG_BOTTOM, (t - 0.58) / 0.42)
+        };
+
         for x in x0..x1 {
             if !in_card(x, y) {
                 continue;
             }
-            let mut color = bg_color(x, y, t);
-
-            // Фиолетовое свечение за планетой справа.
-            let d = dist(x, y, PLANET_CX - 16, PLANET_CY + 10) / 52.0;
-            if d < 1.0 {
-                color = mix(color, NEBULA_PURPLE, quantize((1.0 - d) * 0.32));
-            }
-            // Холодное синее — слева снизу.
-            let d = dist(x, y, 16, 66) / 54.0;
-            if d < 1.0 {
-                color = mix(color, NEBULA_BLUE, quantize((1.0 - d) * 0.24));
-            }
-            // Индиговая дымка у верхней кромки.
-            let d = dist(x, y, 72, 2) / 46.0;
-            if d < 1.0 {
-                color = mix(color, NEBULA_INDIGO, quantize((1.0 - d) * 0.18));
-            }
+            let planet_glow =
+                (1.0 - dist(x, y, PLANET_CX, PLANET_CY) / (PLANET_R as f32 + 14.0)).clamp(0.0, 1.0);
+            let color = mix(base, GLOW_VIOLET, planet_glow * 0.20);
             canvas.put(x, y, color);
         }
     }
 }
 
-/// Цвет фона по вертикали: четыре оттенка, между ними — дизеринг Байера.
-fn bg_color(x: i32, y: i32, t: f32) -> Rgb {
-    let pos = t.clamp(0.0, 1.0) * (BG_STOPS.len() - 1) as f32;
-    let index = (pos.floor() as usize).min(BG_STOPS.len() - 2);
-    let frac = pos - index as f32;
-    let threshold = (BAYER[(y & 3) as usize][(x & 3) as usize] as f32 + 0.5) / 16.0;
-    if frac > threshold {
-        BG_STOPS[index + 1]
-    } else {
-        BG_STOPS[index]
-    }
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |from: u8, to: u8| (from as f32 + (to as f32 - from as f32) * t).round() as u8;
+    (ch(a.0, b.0), ch(a.1, b.1), ch(a.2, b.2))
 }
 
-/// Мягкое смешение с шагом 1/6: туманности остаются ступенчатыми, а не
-/// размытыми.
-fn quantize(t: f32) -> f32 {
-    (t.clamp(0.0, 1.0) * 6.0).round() / 6.0
-}
-
+/// Небольшой фиксированный набор звёзд. Никакой псевдослучайной россыпи:
+/// расположение всегда одинаковое и не конкурирует с текстом.
 fn paint_stars(canvas: &mut Canvas) {
-    let mut seed: u32 = 0x9e37_79b9;
-    for i in 0..70 {
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let fx = (seed >> 9 & 0x7FFF) as f32 / 32_767.0;
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let fy = (seed >> 9 & 0x7FFF) as f32 / 32_767.0;
-        let x = CARD.0 + 2 + (fx * (CARD.2 - CARD.0 - 4) as f32) as i32;
-        let y = CARD.1 + 2 + (fy * (CARD.3 - CARD.1 - 4) as f32) as i32;
+    // Маленькие звёзды расставлены вручную, как в выбранном макете.
+    const STARS: [(i32, i32, Rgb); 6] = [
+        (13, 14, (100, 96, 207)),
+        (43, 10, (111, 105, 218)),
+        (121, 11, (111, 105, 218)),
+        (151, 15, (100, 96, 207)),
+        (13, 35, (83, 78, 177)),
+        (43, 36, (83, 78, 177)),
+    ];
 
-        if star_forbidden(x, y) {
-            continue;
-        }
-
-        let color = match i % 7 {
-            0 => (238, 240, 255),
-            1 => (204, 206, 255),
-            2 => (174, 176, 240),
-            3 => (146, 150, 214),
-            4 => (120, 124, 190),
-            5 => (100, 104, 166),
-            _ => (84, 88, 148),
-        };
-        canvas.put(x, y, color);
-        if i % 11 == 0 {
-            blend(canvas, x + 1, y, color, 0.4);
-            blend(canvas, x, y + 1, color, 0.4);
+    for (x, y, color) in STARS {
+        if !star_forbidden(x, y) {
+            canvas.put(x, y, color);
         }
     }
 }
 
-/// Яркие звёзды-акценты разного размера: маленькие крестики и одиночные
-/// точки. Немного, чтобы не перегружать карточку.
+/// Несколько маленьких крестовых бликов разного размера.
 fn paint_stars_foreground(canvas: &mut Canvas) {
-    for (x, y, r) in [(9, 39, 2), (29, 47, 1), (8, 8, 1), (31, 11, 1)] {
-        plus(canvas, x, y, r, (204, 206, 255));
-    }
-    for (x, y, r) in [(130, 12, 1), (140, 47, 2), (127, 50, 1)] {
-        plus(canvas, x, y, r, (172, 168, 246));
-    }
-    for (x, y) in [(26, 33), (137, 57), (121, 54)] {
-        canvas.put(x, y, (150, 148, 224));
+    for (x, y, radius, color) in [
+        (11, 28, 1, (110, 103, 220)),
+        (37, 39, 1, (126, 119, 226)),
+        (128, 12, 1, (104, 98, 207)),
+    ] {
+        if !star_forbidden(x, y) {
+            sparkle(canvas, x, y, radius, color);
+        }
     }
 }
 
+/// Едва заметная горизонтальная линия за док-панелью — деталь исходного макета.
+fn paint_horizon_line(canvas: &mut Canvas) {
+    let y = 40;
+    let color = (35, 36, 78);
+    for x in CARD.0 + 2..CARD.2 - 2 {
+        if in_card(x, y) {
+            canvas.blend(x, y, color, 0.46);
+        }
+    }
+}
+
+/// Планета рисуется только внутри основной карточки и не может образовать
+/// отдельный выступ за пределами панели.
 fn paint_planet(canvas: &mut Canvas) {
-    // Ореол вокруг планеты — мягкий слой, сами пиксели планеты не размываются.
-    let halo = PLANET_R + 10;
-    for y in (PLANET_CY - halo).max(CARD.1)..(PLANET_CY + halo).min(CARD.3) {
-        for x in (PLANET_CX - halo).max(CARD.0)..(PLANET_CX + halo).min(CARD.2) {
+    // Hand-tuned procedural pixel-art terrain. The reference has a lit,
+    // lavender upper-left limb and mottled, layered surface — not a smooth
+    // gradient with evenly spaced crater dots.
+    let halo_radius = PLANET_R + 6;
+
+    for y in (PLANET_CY - halo_radius).max(CARD.1)..(PLANET_CY + halo_radius).min(CARD.3) {
+        for x in (PLANET_CX - halo_radius).max(CARD.0)..CARD.2 {
             if !in_card(x, y) {
                 continue;
             }
-            let d = dist(x, y, PLANET_CX, PLANET_CY);
-            if d > PLANET_R as f32 && d < halo as f32 {
-                let t = 1.0 - (d - PLANET_R as f32) / (halo - PLANET_R) as f32;
-                blend(canvas, x, y, (88, 66, 198), quantize(t * 0.2));
+            let distance = dist(x, y, PLANET_CX, PLANET_CY);
+            if distance < PLANET_R as f32 || distance >= halo_radius as f32 {
+                continue;
             }
+            let fade = (1.0 - (distance - PLANET_R as f32) / 6.0).clamp(0.0, 1.0);
+            canvas.blend(x, y, (104, 96, 218), fade * 0.18);
         }
     }
 
-    // Дальняя половина кольца — за планетой.
-    paint_ring(canvas, false);
+    const SURFACE: [Rgb; 7] = [
+        (25, 22, 70),
+        (37, 31, 94),
+        (51, 42, 123),
+        (68, 56, 151),
+        (88, 74, 177),
+        (113, 99, 202),
+        (143, 129, 229),
+    ];
+    const DEEP: Rgb = (28, 24, 76);
+    const MID_RIDGE: Rgb = (125, 113, 213);
+    const LIT_RIM: Rgb = (177, 169, 255);
 
-    // Диск: пиксельная светотень, тёмные «моря» и кратеры.
-    for y in (PLANET_CY - PLANET_R)..=(PLANET_CY + PLANET_R) {
-        for x in (PLANET_CX - PLANET_R)..=(PLANET_CX + PLANET_R) {
+    // Рисуем весь диск, а не только верхнюю половину. Скруглённая карточка
+    // сама обрезает луну по своей форме.
+    for y in (PLANET_CY - PLANET_R).max(CARD.1)..(PLANET_CY + PLANET_R + 1).min(CARD.3) {
+        for x in (PLANET_CX - PLANET_R).max(CARD.0)..CARD.2 {
             if !in_card(x, y) {
                 continue;
             }
             let dx = (x - PLANET_CX) as f32;
             let dy = (y - PLANET_CY) as f32;
-            let d = (dx * dx + dy * dy).sqrt();
-            if d > PLANET_R as f32 + 0.2 {
+            let distance = (dx * dx + dy * dy).sqrt();
+            if distance > PLANET_R as f32 {
                 continue;
             }
 
-            // Источник света сверху-слева, терминатор — справа-снизу.
-            let light = (0.62 - (dx * 0.58 + dy * 0.82) / PLANET_R as f32 * 0.62).clamp(0.0, 1.0);
-            let mut color = dithered_shade(x, y, light, &PLANET_SHADES);
+            let terrain = planet_height(dx, dy);
+            // Approximate the terrain normal from the local height gradient.
+            // This makes ridges and basins catch light instead of reading as
+            // flat colored blobs.
+            let slope_x = planet_height(dx + 1.0, dy) - planet_height(dx - 1.0, dy);
+            let slope_y = planet_height(dx, dy + 1.0) - planet_height(dx, dy - 1.0);
 
-            // Тёмные участки поверхности.
-            for (ox, oy, rx, ry) in [
-                (-7.0_f32, -3.0, 6.0, 4.0),
-                (4.0, 7.0, 5.0, 3.0),
-                (-1.0, -11.0, 4.0, 2.0),
+            let nx = dx / PLANET_R as f32;
+            let ny = dy / PLANET_R as f32;
+            let directional = (-nx * 0.52 - ny * 0.85).clamp(-1.0, 1.0);
+            let relief_light = -slope_x * 1.65 - slope_y * 1.25;
+            let lighting = (directional + relief_light).clamp(-1.0, 1.0);
+
+            // Quantized diffuse shading with height variation. It preserves
+            // the hard pixels while providing much richer tonal structure.
+            let tonal = (0.22 + lighting.max(0.0) * 0.57 + (terrain - 0.5) * 0.72).clamp(0.0, 1.0);
+            let palette_index =
+                ((tonal * (SURFACE.len() - 1) as f32).round() as usize).min(SURFACE.len() - 1);
+            let mut color = SURFACE[palette_index];
+
+            // Large dark maria and layered cloudy patches — deliberately
+            // irregular rather than circular crater outlines.
+            let flow_x = dx + dy * 0.28;
+            let flow_y = dy - dx * 0.20;
+            let maria = value_noise(flow_x * 0.18 + 7.0, flow_y * 0.16 - 12.0, 0xA341_316C);
+            if maria < 0.30 && lighting < 0.78 {
+                color = mix(color, DEEP, (0.30 - maria) * 0.72);
+            } else if maria > 0.72 && lighting > 0.10 {
+                color = mix(color, MID_RIDGE, (maria - 0.72) * 0.48);
+            }
+
+            // A few shallow impact basins, with broken rims and offset shadows.
+            // They add lunar character without the old polka-dot appearance.
+            for (ox, oy, rx, ry, depth) in [
+                (-23.0_f32, -18.0, 4.0_f32, 3.1_f32, 0.30_f32),
+                (-13.0, -25.0, 3.3, 2.8, 0.24),
+                (-29.0, -7.0, 3.0, 3.6, 0.22),
+                (-19.0, 3.0, 2.8, 2.4, 0.20),
+                (-7.0, -13.0, 3.8, 2.2, 0.20),
             ] {
-                let nd = ((dx - ox) / rx).powi(2) + ((dy - oy) / ry).powi(2);
-                if nd < 1.0 {
-                    color = mix(color, PLANET_SEA, quantize((1.0 - nd) * 0.55));
+                let qx = (dx - ox) / rx;
+                let qy = (dy - oy) / ry;
+                let radial = (qx * qx + qy * qy).sqrt();
+                let warp =
+                    (value_noise((dx - ox) * 0.52 + 17.0, (dy - oy) * 0.52 - 9.0, 0xC801_3EA4)
+                        - 0.5)
+                        * 0.20;
+                let crater = radial + warp;
+                if crater < 0.72 {
+                    color = mix(color, DEEP, (0.72 - crater) * depth);
+                } else if crater < 1.02 && dx + dy < 0.0 {
+                    color = mix(color, MID_RIDGE, (1.02 - crater) * depth * 0.40);
                 }
             }
 
-            // Кратеры: тёмное дно и светлая кромка со стороны света.
-            for (ox, oy, cr) in [
-                (-8.0_f32, -6.0, 3.2),
-                (7.0, -3.0, 2.4),
-                (-3.0, 6.0, 2.6),
-                (9.0, 7.0, 1.6),
-                (-11.0, 3.0, 1.4),
-            ] {
-                let cd = ((dx - ox).powi(2) + (dy - oy).powi(2)).sqrt();
-                if cd <= cr {
-                    color = mix(color, PLANET_SEA, 0.5);
-                    if (dx - ox) + (dy - oy) > cr * 0.9 {
-                        color = mix(color, (8, 7, 20), 0.35);
-                    }
-                } else if cd <= cr + 0.9 && (dx - ox) + (dy - oy) < 0.0 {
-                    color = mix(color, PLANET_RIM, 0.4);
-                }
+            // Small pixel clusters: dark chips and occasional lavender flakes.
+            let flecks = value_noise(flow_x * 0.92 + 29.0, flow_y * 0.88 + 3.0, 0xAD90_7A2D);
+            if flecks < 0.18 && lighting < 0.68 {
+                color = mix(color, DEEP, (0.18 - flecks) * 1.8);
+            } else if flecks > 0.84 && lighting > 0.16 {
+                color = mix(color, (154, 145, 239), (flecks - 0.84) * 1.45);
             }
 
-            // Тонкий лимб: светлый сверху-слева, тёмный снизу-справа.
-            if d > PLANET_R as f32 - 1.2 {
-                if light > 0.5 {
-                    color = mix(color, PLANET_RIM, 0.5);
-                } else {
-                    color = mix(color, (8, 7, 20), 0.55);
-                }
+            // Bright crescent on the illuminated limb. The highlight is
+            // strongest on the upper-left arc and fades naturally downwards.
+            let limb = PLANET_R as f32 - distance;
+            if lighting > -0.02 && limb < 4.6 {
+                let edge = ((4.6 - limb) / 4.6).clamp(0.0, 1.0);
+                let lit = ((lighting + 0.02) / 0.82).clamp(0.0, 1.0);
+                let strength = edge * lit;
+                color = mix(color, LIT_RIM, strength * 0.78);
             }
 
             canvas.put(x, y, color);
         }
     }
-
-    // Ближняя половина кольца — поверх планеты.
-    paint_ring(canvas, true);
 }
 
-/// Кольцо: аккуратная дуга в один-два пикселя, задняя половина темнее.
-fn paint_ring(canvas: &mut Canvas, front: bool) {
-    let steps = 1400;
-    for i in 0..steps {
-        let a = i as f32 / steps as f32 * std::f32::consts::TAU;
-        let ey = RING_RY * a.sin();
-        if (ey >= 0.0) != front {
-            continue;
-        }
-        let ex = RING_RX * a.cos();
-        let x = PLANET_CX + ex.round() as i32;
-        let y = PLANET_CY + ey.round() as i32;
-        if !in_card(x, y) {
-            continue;
-        }
-        if front {
-            // Передняя дуга: светлая линия с тёмной подложкой.
-            blend(canvas, x, y, RING_LIGHT, 0.9);
-            blend(canvas, x, y + 1, RING_MAIN, 0.7);
-            blend(canvas, x, y - 1, RING_DARK, 0.35);
-        } else {
-            // Задняя дуга уходит за планету и выглядит темнее.
-            blend(canvas, x, y, RING_DARK, 0.85);
-            blend(canvas, x, y - 1, RING_MAIN, 0.45);
+/// Multi-scale terrain height. The domain warp creates broad diagonal mineral
+/// bands; medium and fine octaves create the broken 16-bit pixel clusters.
+fn planet_height(dx: f32, dy: f32) -> f32 {
+    let flow_x = dx + dy * 0.28;
+    let flow_y = dy - dx * 0.20;
+
+    let warp_x = (value_noise(flow_x * 0.14 + 5.0, flow_y * 0.13 + 19.0, 0x6C8E_9CF5) - 0.5) * 5.0;
+    let warp_y = (value_noise(flow_x * 0.13 - 17.0, flow_y * 0.15 + 8.0, 0xB529_7A4D) - 0.5) * 4.0;
+
+    let u = flow_x + warp_x;
+    let v = flow_y + warp_y;
+    let broad = value_noise(u * 0.14 + 19.0, v * 0.13 - 7.0, 0x41C6_4E6D);
+    let medium = value_noise(u * 0.33 - 5.0, v * 0.31 + 13.0, 0x2A91_7B3D);
+    let fine = value_noise(u * 0.72 + 3.0, v * 0.69 - 11.0, 0x6D2B_79F5);
+    let grain = value_noise(u * 1.18 - 23.0, v * 1.12 + 29.0, 0x9E37_79B9);
+
+    let mut height = broad * 0.40 + medium * 0.32 + fine * 0.21 + grain * 0.07;
+
+    // Subtle impact depressions are part of the height map, so their rims
+    // receive directional light like actual terrain.
+    for (ox, oy, rx, ry, depth) in [
+        (-23.0_f32, -18.0, 4.0_f32, 3.1_f32, 0.12_f32),
+        (-13.0, -25.0, 3.3, 2.8, 0.10),
+        (-29.0, -7.0, 3.0, 3.6, 0.09),
+        (-19.0, 3.0, 2.8, 2.4, 0.08),
+        (-7.0, -13.0, 3.8, 2.2, 0.08),
+    ] {
+        let qx = (dx - ox) / rx;
+        let qy = (dy - oy) / ry;
+        let q = (qx * qx + qy * qy).sqrt();
+        if q < 0.72 {
+            height -= depth * (1.0 - q / 0.72);
+        } else if q < 1.0 {
+            height += depth * 0.24 * (1.0 - (q - 0.72) / 0.28);
         }
     }
+
+    height
 }
 
-/// Ступенчатая светотень по палитре: между соседними оттенками переход
-/// рисуется дизерингом Байера.
-fn dithered_shade(x: i32, y: i32, t: f32, stops: &[Rgb]) -> Rgb {
-    let pos = t.clamp(0.0, 1.0) * (stops.len() - 1) as f32;
-    let index = (pos.floor() as usize).min(stops.len() - 2);
-    let frac = pos - index as f32;
-    let threshold = (BAYER[(y & 3) as usize][(x & 3) as usize] as f32 + 0.5) / 16.0;
-    if frac > threshold {
-        stops[index + 1]
-    } else {
-        stops[index]
-    }
+/// Stable integer hash converted to [0, 1]. No RNG state and no allocations.
+fn hash_noise(x: i32, y: i32, seed: u32) -> f32 {
+    let mut value =
+        (x as u32).wrapping_mul(0x8DA6_B343) ^ (y as u32).wrapping_mul(0xD816_3841) ^ seed;
+    value ^= value >> 13;
+    value = value.wrapping_mul(0x85EB_CA6B);
+    value ^= value >> 16;
+    (value & 0x00FF_FFFF) as f32 / 16_777_215.0
 }
 
-/// Большая четырёхконечная звезда слева — главный акцент декора.
+/// Smooth value noise. It is used only for the planet's terrain, not for the
+/// background, so the rest of the panel remains clean and noise-free.
+fn value_noise(x: f32, y: f32, seed: u32) -> f32 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f32;
+    let fy = y - iy as f32;
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+
+    let top_left = hash_noise(ix, iy, seed);
+    let top_right = hash_noise(ix + 1, iy, seed);
+    let bottom_left = hash_noise(ix, iy + 1, seed);
+    let bottom_right = hash_noise(ix + 1, iy + 1, seed);
+
+    let top = top_left + (top_right - top_left) * sx;
+    let bottom = bottom_left + (bottom_right - bottom_left) * sx;
+    top + (bottom - top) * sy
+}
+
 fn paint_large_star(canvas: &mut Canvas) {
-    let (cx, cy) = (17, 20);
-    let arm: i32 = 6;
+    let (cx, cy) = (26, 25);
 
-    // Очень мягкое свечение, чтобы звезда светилась, но не «мылила» фон.
-    for y in cy - 8..=cy + 8 {
-        for x in cx - 8..=cx + 8 {
+    // Свечение остаётся внутри карточки и не превращается в шумовой ореол.
+    for y in cy - 9..=cy + 9 {
+        for x in cx - 10..=cx + 10 {
             if !in_card(x, y) {
                 continue;
             }
-            let d = dist(x, y, cx, cy);
-            if d < 8.0 {
-                blend(
-                    canvas,
-                    x,
-                    y,
-                    (96, 78, 200),
-                    quantize((1.0 - d / 8.0) * 0.16),
-                );
+            let dx = (x - cx) as f32 / 10.0;
+            let dy = (y - cy) as f32 / 9.0;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d < 1.0 {
+                canvas.blend(x, y, (85, 78, 190), (1.0 - d) * 0.20);
             }
         }
     }
 
-    // Тонкие оси и чуть более яркое ядро.
-    let color = (222, 224, 255);
-    for d in -arm..=arm {
-        canvas.put(cx + d, cy, color);
-        canvas.put(cx, cy + d, color);
+    // Ступенчатый силуэт четырёхконечной звезды.
+    for dy in -8i32..=8 {
+        let half_width: i32 = match dy.abs() {
+            0 => 8,
+            1 => 5,
+            2 => 3,
+            3 => 2,
+            4 => 2,
+            5 => 1,
+            6 => 1,
+            7 => 1,
+            _ => 0,
+        };
+        for dx in -half_width..=half_width {
+            let radial = dx.abs() + dy.abs();
+            let color = match radial {
+                0..=1 => (248, 247, 255),
+                2..=4 => (196, 190, 255),
+                5..=7 => (151, 142, 246),
+                _ => (116, 106, 225),
+            };
+            canvas.put(cx + dx, cy + dy, color);
+        }
     }
-    canvas.fill(cx - 1, cy - 1, cx + 1, cy + 1, (255, 255, 255));
-    for (dx, dy) in [(-2, -2), (2, -2), (-2, 2), (2, 2)] {
-        canvas.put(cx + dx, cy + dy, (204, 204, 255));
-    }
-    // Короткие диагональные искры — звезда остаётся четырёхконечной.
-    for (dx, dy) in [(-3, -3), (3, -3), (-3, 3), (3, 3)] {
-        canvas.put(cx + dx, cy + dy, (148, 142, 220));
-    }
+    canvas.put(cx, cy, (255, 255, 255));
 }
 
-/// Рамка карточки: ступенчатое свечение, основной контур и тонкая светлая
-/// линия внутри. Углы плавные по композиции, но остаются пиксельными.
+/// Двухслойная тонкая рамка и полупрозрачное внешнее свечение.
 fn paint_card_border(canvas: &mut Canvas) {
-    let (x0, y0, x1, y1) = CARD;
-
-    // Внешнее фиолетовое свечение: два пиксельных слоя вокруг карточки.
+    // Полупрозрачное свечение на прозрачных пикселях за пределами карточки.
     for y in HALO.1..HALO.3 {
         for x in HALO.0..HALO.2 {
-            if in_card(x, y) || !in_round_rect(x, y, HALO, HALO_RADIUS) {
+            if !in_round_rect(x, y, HALO, HALO_RADIUS) || in_card(x, y) {
                 continue;
             }
-            let inner = in_round_rect(x, y, expand(CARD, 1), CARD_RADIUS + 1);
-            canvas.put(x, y, if inner { HALO_INNER } else { HALO_OUTER });
+
+            let mut layer = 1;
+            while layer < 7 && !in_round_rect(x, y, expand(CARD, layer), CARD_RADIUS + layer) {
+                layer += 1;
+            }
+            let (color, alpha) = match layer {
+                1..=2 => (INNER_LINE, 58),
+                3..=4 => (OUTER_LINE, 35),
+                _ => (OUTER_LINE, 18),
+            };
+            canvas.put_alpha(x, y, color, alpha);
         }
     }
 
-    // Основная линия рамки.
-    for y in y0..y1 {
-        for x in x0..x1 {
+    // Один чёткий контур. Верхние углы и участки верхней грани ярче.
+    for y in CARD.1..CARD.3 {
+        for x in CARD.0..CARD.2 {
             if !in_card(x, y) {
                 continue;
             }
@@ -1008,71 +1232,70 @@ fn paint_card_border(canvas: &mut Canvas) {
             if !edge {
                 continue;
             }
-            // Светлый акцент на верхней и левой кромке, основной цвет — ниже.
-            let accent = (y == y0 && x < x0 + 56) || (x == x0 && y < y0 + 34);
-            canvas.put(x, y, if accent { FRAME_LIGHT } else { FRAME });
-        }
-    }
 
-    // Тонкий светлый контур на расстоянии двух пикселей от края.
-    let inset = (x0 + 2, y0 + 2, x1 - 2, y1 - 2);
-    let inset_radius = (CARD_RADIUS - 2).max(1);
-    for y in inset.1..inset.3 {
-        for x in inset.0..inset.2 {
-            if !in_round_rect(x, y, inset, inset_radius) {
-                continue;
-            }
-            let edge = !in_round_rect(x - 1, y, inset, inset_radius)
-                || !in_round_rect(x + 1, y, inset, inset_radius)
-                || !in_round_rect(x, y - 1, inset, inset_radius)
-                || !in_round_rect(x, y + 1, inset, inset_radius);
-            if edge {
-                canvas.put(x, y, INNER_LINE);
-            }
+            let is_top = y <= CARD.1 + 1;
+            let is_corner = (x <= CARD.0 + CARD_RADIUS && y <= CARD.1 + CARD_RADIUS)
+                || (x >= CARD.2 - CARD_RADIUS - 1 && y <= CARD.1 + CARD_RADIUS);
+            let color = if is_corner {
+                CORNER_GLOW
+            } else if is_top {
+                INNER_LINE_BRIGHT
+            } else if y >= CARD.3 - 2 {
+                INNER_LINE
+            } else if x >= CARD.2 - 2 {
+                INNER_LINE_DIM
+            } else {
+                INNER_LINE
+            };
+            canvas.put(x, y, color);
         }
     }
 }
 
-/// Общая панель транспорта: тёмная объёмная подложка со светящейся рамкой,
-/// которая немного выступает за нижний край карточки.
-fn paint_control_panel(canvas: &mut Canvas) {
-    let (x0, y0, x1, y1) = PANEL;
+/// Док — обычная мягко скруглённая прямоугольная капсула,
+/// а не сужающаяся или ромбовидная игровая панель.
+fn in_plate(x: i32, y: i32) -> bool {
+    in_round_rect(x, y, PLATE, PLATE_RADIUS)
+}
 
-    // Мягкая тень и фиолетовый ореол вокруг панели (только внутри карточки).
-    for y in y0 - 2..y1 {
-        for x in x0 - 2..x1 + 2 {
-            if in_rect(x, y, PANEL) || !in_round_rect(x, y, expand(PANEL, 2), PANEL_RADIUS + 2) {
-                continue;
-            }
-            if !in_card(x, y) {
-                continue;
-            }
-            if y >= y0 + 3 {
-                blend(canvas, x, y, (5, 4, 14), 0.32);
-            } else {
-                blend(canvas, x, y, PANEL_LINE, 0.10);
+/// Небольшой запас вокруг дока для мягкой тени и Windows window region.
+fn in_plate_expanded(x: i32, y: i32, pad: i32) -> bool {
+    in_round_rect(x, y, expand(PLATE, pad), PLATE_RADIUS + pad)
+}
+
+fn in_planet(x: i32, y: i32) -> bool {
+    in_card(x, y) && dist(x, y, PLANET_CX, PLANET_CY) <= PLANET_R as f32 + 0.5
+}
+
+/// Нижняя панель управления — скруглённая тёмная капсула,
+/// слегка перекрывающая нижнюю границу основной карточки.
+fn paint_control_panel(canvas: &mut Canvas) {
+    // Сдержанная тень по внешнему краю. Она не должна превращаться в чёрную обводку.
+    for y in PLATE.1 - 2..(PLATE.3 + 2).min(ART_H as i32) {
+        for x in PLATE.0 - 2..PLATE.2 + 2 {
+            if in_plate_expanded(x, y, 2) && !in_plate(x, y) {
+                canvas.blend_alpha(x, y, (8, 8, 25), 0.16);
             }
         }
     }
 
-    // Корпус с вертикальными полосами — без сглаженных градиентов.
-    for y in y0..y1 {
-        let t = (y - y0) as f32 / (y1 - y0 - 1) as f32;
-        let fill = mix(PANEL_TOP, PANEL_BOTTOM, t);
-        for x in x0..x1 {
-            if in_round_rect(x, y, PANEL, PANEL_RADIUS) {
+    // Глубокий индиго с почти незаметным вертикальным перепадом.
+    let height = (PLATE.3 - PLATE.1 - 1).max(1) as f32;
+    for y in PLATE.1..PLATE.3 {
+        let t = (y - PLATE.1) as f32 / height;
+        let fill = mix(PLATE_TOP, PLATE_BOTTOM, t * 0.62);
+        for x in PLATE.0..PLATE.2 {
+            if in_plate(x, y) {
                 canvas.put(x, y, fill);
             }
         }
     }
 
-    // Светящаяся рамка и внутренняя кромка.
-    outline(canvas, PANEL, PANEL_RADIUS, PANEL_LINE);
-    outline_inset(canvas, PANEL, PANEL_RADIUS, 2, PANEL_INNER, 0.9);
-    // Верхний блик панели.
-    for x in x0 + 5..x1 - 5 {
-        if in_round_rect(x, y0 + 1, PANEL, PANEL_RADIUS) {
-            blend(canvas, x, y0 + 1, (190, 180, 255), 0.14);
+    // Один тонкий лавандовый контур и едва заметный верхний блик.
+    outline(canvas, PLATE, PLATE_RADIUS, PLATE_EDGE);
+    for x in PLATE.0 + 10..PLATE.2 - 10 {
+        if in_plate(x, PLATE.1 + 1) {
+            canvas.blend(x, PLATE.1 + 1, PLATE_HI, 0.28);
         }
     }
 }
@@ -1081,76 +1304,101 @@ fn paint_buttons(canvas: &mut Canvas, is_playing: bool, hovered: Option<u8>, pre
     for (index, rect, is_play) in [(0_u8, PREV, false), (1, PLAY, true), (2, NEXT, false)] {
         let hover = hovered == Some(index);
         let down = pressed == Some(index);
+        let radius = 5;
 
-        let (fill, line) = match (is_play, down, hover) {
-            (true, true, _) => (PLAY_FILL_DOWN, PLAY_LINE),
-            (true, false, true) => (PLAY_FILL_HOVER, PLAY_LINE),
-            (true, false, false) => (PLAY_FILL, PLAY_LINE),
-            (false, true, _) => (BTN_FILL_DOWN, BTN_LINE),
-            (false, false, true) => (BTN_FILL_HOVER, BTN_LINE),
-            (false, false, false) => (BTN_FILL, BTN_LINE),
-        };
-
-        // Свечение: у центральной кнопки постоянное, у боковых — при наведении.
-        // Намеренно мягкое, чтобы не забивать панель.
+        // Свечение центральной кнопки и кнопки под курсором.
         if is_play || hover {
-            let glow = if is_play { PLAY_FILL } else { FRAME };
-            let strength = if is_play { 0.22 } else { 0.16 };
-            for y in rect.1 - 2..rect.3 + 2 {
-                for x in rect.0 - 2..rect.2 + 2 {
-                    if in_round_rect(x, y, rect, 3) {
-                        continue;
-                    }
-                    if in_round_rect(x, y, expand(rect, 2), 5) {
-                        canvas.blend_alpha(x, y, glow, strength);
+            let strength = if is_play { 0.27 } else { 0.15 };
+            for y in rect.1 - 3..rect.3 + 3 {
+                for x in rect.0 - 3..rect.2 + 3 {
+                    if !in_round_rect(x, y, rect, radius)
+                        && in_round_rect(x, y, expand(rect, 3), radius + 3)
+                    {
+                        canvas.blend_alpha(x, y, (124, 113, 237), strength);
                     }
                 }
             }
         }
 
-        // Корпус.
+        let (from, to) = if is_play {
+            match (down, hover) {
+                (true, _) => (PLAY_FILL_DOWN, PLAY_FILL_DOWN),
+                (false, true) => (PLAY_FILL_HOVER_TOP, PLAY_FILL_HOVER_BOTTOM),
+                (false, false) => (PLAY_FILL_TOP, PLAY_FILL_BOTTOM),
+            }
+        } else if down {
+            (BTN_FILL_DOWN, BTN_FILL_DOWN)
+        } else if hover {
+            (BTN_FILL_HOVER, BTN_FILL_HOVER)
+        } else {
+            (BTN_FILL, (25, 27, 73))
+        };
+
+        // Небольшая тень под корпусом.
+        for y in rect.1 + 1..rect.3 + 1 {
+            for x in rect.0 + 1..rect.2 + 1 {
+                if in_round_rect(x, y, expand(rect, 1), radius + 1) {
+                    canvas.blend_alpha(x, y, (5, 5, 20), 0.22);
+                }
+            }
+        }
+
         for y in rect.1..rect.3 {
+            let t = (y - rect.1) as f32 / (rect.3 - rect.1 - 1).max(1) as f32;
+            let fill = mix(from, to, t);
             for x in rect.0..rect.2 {
-                if in_round_rect(x, y, rect, 3) {
+                if in_round_rect(x, y, rect, radius) {
                     canvas.put(x, y, fill);
                 }
             }
         }
-        outline(canvas, rect, 3, line);
-        // Внутренняя светлая рамка.
-        outline_inset(canvas, rect, 3, 2, line, 0.45);
-        // Верхний блик.
-        for x in rect.0 + 4..rect.2 - 4 {
-            blend(canvas, x, rect.1 + 1, (232, 230, 255), 0.22);
-        }
-        // Нажатие: верхняя внутренняя тень.
-        if down {
-            for x in rect.0 + 3..rect.2 - 3 {
-                blend(canvas, x, rect.1 + 1, (0, 0, 0), 0.35);
-                blend(canvas, x, rect.1 + 2, (0, 0, 0), 0.20);
+
+        let line = if is_play {
+            PLAY_LINE
+        } else if hover {
+            BTN_LINE_HOVER
+        } else {
+            BTN_LINE
+        };
+        outline(canvas, rect, radius, line);
+
+        // Верхний левый пиксельный блик создаёт ощущение объёмной кнопки.
+        for y in rect.1 + 1..(rect.1 + 5).min(rect.3) {
+            for x in rect.0 + 1..(rect.0 + 6).min(rect.2) {
+                if in_round_rect(x, y, rect, radius)
+                    && (!in_round_rect(x - 1, y, rect, radius)
+                        || !in_round_rect(x, y - 1, rect, radius))
+                {
+                    let highlight = if is_play {
+                        (245, 242, 255)
+                    } else {
+                        (164, 157, 248)
+                    };
+                    canvas.blend(x, y, highlight, 0.46);
+                }
             }
         }
 
         let shift = if down { 1 } else { 0 };
+        let icon = if is_play { ICON_WHITE } else { ICON_SOFT };
         match index {
             1 => {
                 if is_playing {
-                    blit(canvas, rect, PAUSE_ICON, ICON_WHITE, 0, shift);
+                    blit(canvas, rect, PAUSE_ICON, icon, 0, shift);
                 } else {
-                    blit(canvas, rect, PLAY_ICON, ICON_WHITE, 0, shift);
+                    blit(canvas, rect, PLAY_ICON, icon, 0, shift);
                 }
             }
-            2 => blit(canvas, rect, NEXT_ICON, ICON_WHITE, 0, shift),
-            _ => blit(canvas, rect, PREV_ICON, ICON_WHITE, 0, shift),
+            2 => blit(canvas, rect, NEXT_ICON, icon, 0, shift),
+            _ => blit(canvas, rect, PREV_ICON, icon, 0, shift),
         }
     }
 }
 
-// ---------- пиктограммы (пиксельные спрайты) ----------
+// ---------- Пиксельные пиктограммы ----------
 
 const PLAY_ICON: &[&str] = &[
-    ".##....", ".###...", ".####..", ".#####.", ".######", ".#####.", ".####..", ".###...",
-    ".##....",
+    "##....", "###...", "####..", "#####.", "######", "#####.", "####..", "###...", "##....",
 ];
 
 const PAUSE_ICON: &[&str] = &[
@@ -1158,14 +1406,29 @@ const PAUSE_ICON: &[&str] = &[
 ];
 
 const PREV_ICON: &[&str] = &[
-    "##......", "##....##", "##..####", "########", "########", "##..####", "##....##", "##......",
+    "##.......",
+    "##.....##",
+    "##....###",
+    "##...####",
+    "##..#####",
+    "##...####",
+    "##....###",
+    "##.....##",
+    "##.......",
 ];
 
 const NEXT_ICON: &[&str] = &[
-    "......##", "##....##", "####..##", "########", "########", "####..##", "##....##", "......##",
+    ".......##",
+    "##.....##",
+    "###....##",
+    "####...##",
+    "#####..##",
+    "####...##",
+    "###....##",
+    "##.....##",
+    ".......##",
 ];
 
-/// Рисует спрайт по центру прямоугольника кнопки.
 fn blit(
     canvas: &mut Canvas,
     rect: (i32, i32, i32, i32),
@@ -1174,14 +1437,19 @@ fn blit(
     dx: i32,
     dy: i32,
 ) {
-    let w = sprite.iter().map(|row| row.len()).max().unwrap_or(0) as i32;
-    let h = sprite.len() as i32;
-    let ox = rect.0 + (rect.2 - rect.0 - w) / 2 + dx;
-    let oy = rect.1 + (rect.3 - rect.1 - h) / 2 + dy;
+    let width = sprite.iter().map(|row| row.len()).max().unwrap_or(0) as i32;
+    let height = sprite.len() as i32;
+    let origin_x = rect.0 + (rect.2 - rect.0 - width) / 2 + dx;
+    let origin_y = rect.1 + (rect.3 - rect.1 - height) / 2 + dy;
+
     for (row_index, row) in sprite.iter().enumerate() {
-        for (col_index, ch) in row.chars().enumerate() {
+        for (column_index, ch) in row.chars().enumerate() {
             if ch == '#' {
-                canvas.put(ox + col_index as i32, oy + row_index as i32, color);
+                canvas.put(
+                    origin_x + column_index as i32,
+                    origin_y + row_index as i32,
+                    color,
+                );
             }
         }
     }
@@ -1217,51 +1485,55 @@ impl Canvas {
         }
     }
 
-    /// Смешивает цвет с уже нарисованным пикселем. Прозрачные пиксели
-    /// остаются прозрачными — так декор не выходит за карточку.
+    fn put_alpha(&mut self, x: i32, y: i32, color: Rgb, alpha: u8) {
+        if self.in_bounds(x, y) {
+            self.px[y as usize * self.w + x as usize] =
+                egui::Color32::from_rgba_unmultiplied(color.0, color.1, color.2, alpha);
+        }
+    }
+
+    /// Смешивает RGB, сохраняя исходную прозрачность пикселя.
     fn blend(&mut self, x: i32, y: i32, color: Rgb, t: f32) {
         if !self.in_bounds(x, y) {
             return;
         }
-        let c = self.px[y as usize * self.w + x as usize];
-        if c.a() == 0 {
+        let index = y as usize * self.w + x as usize;
+        let current = self.px[index];
+        if current.a() == 0 {
             return;
         }
+
         let t = t.clamp(0.0, 1.0);
-        let ch = |from: u8, to: u8| (from as f32 + (to as f32 - from as f32) * t).round() as u8;
-        self.px[y as usize * self.w + x as usize] = egui::Color32::from_rgba_unmultiplied(
-            ch(c.r(), color.0),
-            ch(c.g(), color.1),
-            ch(c.b(), color.2),
-            c.a(),
+        let channel =
+            |from: u8, to: u8| (from as f32 + (to as f32 - from as f32) * t).round() as u8;
+        self.px[index] = egui::Color32::from_rgba_unmultiplied(
+            channel(current.r(), color.0),
+            channel(current.g(), color.1),
+            channel(current.b(), color.2),
+            current.a(),
         );
     }
 
-    /// Смешивает полупрозрачный цвет поверх пикселя. Прозрачные пиксели
-    /// заполняются цветом: вся видимая область ограничена контуром карточки.
-    fn blend_alpha(&mut self, x: i32, y: i32, color: Rgb, t: f32) {
+    /// Смешивает цвет с существующим пикселем, а на прозрачной поверхности
+    /// создаёт настоящий полупрозрачный пиксель — это нужно для внешнего glow.
+    fn blend_alpha(&mut self, x: i32, y: i32, color: Rgb, strength: f32) {
         if !self.in_bounds(x, y) {
             return;
         }
-        let c = self.px[y as usize * self.w + x as usize];
-        if c.a() == 0 {
-            self.put(x, y, color);
+        let index = y as usize * self.w + x as usize;
+        let current = self.px[index];
+        let strength = strength.clamp(0.0, 1.0);
+        if current.a() == 0 {
+            self.px[index] = egui::Color32::from_rgba_unmultiplied(
+                color.0,
+                color.1,
+                color.2,
+                (strength * 255.0).round() as u8,
+            );
         } else {
-            self.blend(x, y, color, t);
+            self.blend(x, y, color, strength);
         }
     }
-
-    fn fill(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: Rgb) {
-        for y in y0..y1 {
-            for x in x0..x1 {
-                self.put(x, y, color);
-            }
-        }
-    }
-}
-
-fn blend(canvas: &mut Canvas, x: i32, y: i32, color: Rgb, t: f32) {
-    canvas.blend(x, y, color, t);
 }
 
 fn in_card(x: i32, y: i32) -> bool {
@@ -1276,7 +1548,6 @@ fn expand(rect: (i32, i32, i32, i32), by: i32) -> (i32, i32, i32, i32) {
     (rect.0 - by, rect.1 - by, rect.2 + by, rect.3 + by)
 }
 
-/// Прямоугольник со «срезанными» пиксельными углами.
 fn in_round_rect(x: i32, y: i32, rect: (i32, i32, i32, i32), radius: i32) -> bool {
     if !in_rect(x, y, rect) {
         return false;
@@ -1284,7 +1555,9 @@ fn in_round_rect(x: i32, y: i32, rect: (i32, i32, i32, i32), radius: i32) -> boo
     let dx = (x - rect.0).min(rect.2 - 1 - x);
     let dy = (y - rect.1).min(rect.3 - 1 - y);
     if dx < radius && dy < radius {
-        (radius - dx) + (radius - dy) <= radius
+        let cx = radius - dx;
+        let cy = radius - dy;
+        cx * cx + cy * cy <= radius * radius
     } else {
         true
     }
@@ -1307,69 +1580,35 @@ fn outline(canvas: &mut Canvas, rect: (i32, i32, i32, i32), radius: i32, color: 
     }
 }
 
-fn outline_inset(
-    canvas: &mut Canvas,
-    rect: (i32, i32, i32, i32),
-    radius: i32,
-    inset: i32,
-    color: Rgb,
-    strength: f32,
-) {
-    let inner = (
-        rect.0 + inset,
-        rect.1 + inset,
-        rect.2 - inset,
-        rect.3 - inset,
-    );
-    let r = (radius - inset).max(1);
-    for y in inner.1..inner.3 {
-        for x in inner.0..inner.2 {
-            if !in_round_rect(x, y, inner, r) {
-                continue;
-            }
-            let edge = !in_round_rect(x - 1, y, inner, r)
-                || !in_round_rect(x + 1, y, inner, r)
-                || !in_round_rect(x, y - 1, inner, r)
-                || !in_round_rect(x, y + 1, inner, r);
-            if edge {
-                blend(canvas, x, y, color, strength);
-            }
-        }
-    }
-}
-
 fn dist(x: i32, y: i32, cx: i32, cy: i32) -> f32 {
     (((x - cx).pow(2) + (y - cy).pow(2)) as f32).sqrt()
 }
 
-fn plus(canvas: &mut Canvas, cx: i32, cy: i32, r: i32, color: Rgb) {
-    for d in -r..=r {
-        let t = if d == 0 { 1.0 } else { 0.6 };
-        blend(canvas, cx + d, cy, color, t);
-        blend(canvas, cx, cy + d, color, t);
+fn sparkle(canvas: &mut Canvas, cx: i32, cy: i32, radius: i32, color: Rgb) {
+    for offset in -radius..=radius {
+        let strength = if offset == 0 { 1.0 } else { 0.62 };
+        canvas.blend_alpha(cx + offset, cy, color, strength);
+        canvas.blend_alpha(cx, cy + offset, color, strength);
     }
-    canvas.put(cx, cy, (255, 255, 255));
+    canvas.put(cx, cy, (248, 247, 255));
 }
 
-/// Запретные зоны для случайных звёзд: текст, крупная звезда, планета.
+/// Зона, где маленькие звёзды не должны пересекать текст, главную звезду
+/// или диск планеты.
 fn star_forbidden(x: i32, y: i32) -> bool {
     if !in_card(x, y) {
         return true;
     }
-    if (34..=126).contains(&x) && (5..=36).contains(&y) {
+    if (45..=151).contains(&x) && (10..=37).contains(&y) {
         return true;
     }
-    if dist(x, y, 17, 20) < 11.0 {
+    let u = (x - 29) as f32 / 12.0;
+    let v = (y - 22) as f32 / 12.0;
+    if u * u + v * v < 1.0 {
         return true;
     }
-    if dist(x, y, PLANET_CX, PLANET_CY) < PLANET_R as f32 + 4.0 {
+    if in_planet(x, y) || dist(x, y, PLANET_CX, PLANET_CY) < PLANET_R as f32 + 5.0 {
         return true;
     }
     false
-}
-
-fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    let t = t.clamp(0.0, 1.0);
-    let ch = |from: u8, to: u8| (from as f32 + (to as f32 - from as f32) * t).round() as u8;
-    (ch(a.0, b.0), ch(a.1, b.1), ch(a.2, b.2))
 }
