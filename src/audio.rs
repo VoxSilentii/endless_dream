@@ -1,5 +1,6 @@
 use rodio::{Decoder, OutputStream, Sink, Source};
 
+use crate::i18n::tr;
 use crate::state::DEFAULT_VOLUME;
 
 use std::collections::VecDeque;
@@ -143,7 +144,7 @@ impl AudioController {
     pub fn send(&self, command: AudioCommand) {
         if self.command_tx.send(command).is_err() {
             if let Some(mut state) = lock_state(&self.state) {
-                state.error = Some("Аудиопоток завершился".to_string());
+                state.error = Some(tr("Audio stream ended", "Аудиопоток завершился").to_string());
                 state.error_is_fatal = true;
                 state.is_playing = false;
                 state.is_paused = false;
@@ -165,7 +166,13 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
         Ok(output) => output,
         Err(err) => {
             if let Some(mut state) = lock_state(&shared_state) {
-                state.error = Some(format!("Не удалось открыть аудиоустройство: {err}"));
+                state.error = Some(format!(
+                    "{} {err}",
+                    tr(
+                        "Could not open audio device:",
+                        "Не удалось открыть аудиоустройство:"
+                    )
+                ));
                 state.error_is_fatal = true;
                 state.is_playing = false;
                 state.is_paused = false;
@@ -236,8 +243,10 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                         set_error(
                             &shared_state,
                             format!(
-                                "Файл слишком большой ({} MB). Максимум 100 MB.",
-                                file_size / 1024 / 1024
+                                "{} ({} MB). {} 100 MB.",
+                                tr("File is too large", "Файл слишком большой"),
+                                file_size / 1024 / 1024,
+                                tr("Maximum is", "Максимум")
                             ),
                         );
                         continue; // пропускаем этот Play, не открываем Decoder
@@ -298,7 +307,13 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                                             }
                                         }
                                         Err(err) => {
-                                            set_error(&shared_state, format!("Ошибка Sink: {err}"));
+                                            set_error(
+                                                &shared_state,
+                                                format!(
+                                                    "{} {err}",
+                                                    tr("Sink error:", "Ошибка Sink:")
+                                                ),
+                                            );
                                         }
                                     }
                                 }
@@ -310,7 +325,8 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                                     set_error(
                                         &shared_state,
                                         format!(
-                                            "Ошибка декодирования '{}' (.{ext}): {err}",
+                                            "{} '{}' (.{ext}): {err}",
+                                            tr("Decoding error", "Ошибка декодирования"),
                                             path.display()
                                         ),
                                     );
@@ -320,7 +336,11 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                         Err(err) => {
                             set_error(
                                 &shared_state,
-                                format!("Ошибка открытия файла '{}': {err}", path.display()),
+                                format!(
+                                    "{} '{}': {err}",
+                                    tr("Could not open file", "Ошибка открытия файла"),
+                                    path.display()
+                                ),
                             );
                         }
                     }

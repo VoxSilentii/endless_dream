@@ -5,6 +5,7 @@
 
 use super::{MusicPlayerApp, PlayMode};
 use crate::audio::{AudioCommand, AudioState};
+use crate::i18n::tr;
 use std::time::{Duration, Instant};
 
 /// Сколько треков подряд могут завершиться фатальной ошибкой, прежде чем
@@ -150,7 +151,7 @@ impl MusicPlayerApp {
             }
             None => {
                 // Последний трек в Normal-режиме — останавливаемся.
-                self.status = "Плейлист закончен".to_string();
+                self.status = tr("Playlist finished", "Плейлист закончен").to_string();
                 false
             }
         }
@@ -190,12 +191,15 @@ impl MusicPlayerApp {
                     // раз и снимаем залипший fatal-флаг через Stop, иначе эта
                     // ветка будет срабатывать на каждом кадре.
                     self.status = if too_many {
-                        "Слишком много ошибок подряд — воспроизведение остановлено".to_string()
+                        tr(
+                            "Too many errors in a row — playback stopped",
+                            "Слишком много ошибок подряд — воспроизведение остановлено",
+                        )
+                        .to_string()
                     } else {
-                        audio_state
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "Воспроизведение остановлено".to_string())
+                        audio_state.error.clone().unwrap_or_else(|| {
+                            tr("Playback stopped", "Воспроизведение остановлено").to_string()
+                        })
                     };
                     self.error_streak = MAX_CONSECUTIVE_ERRORS + 1;
                     self.audio.send(AudioCommand::Stop);

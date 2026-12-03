@@ -1,6 +1,7 @@
 // ui.rs
 use crate::TrayHandle;
 use crate::audio::{AudioCommand, AudioController, AudioState};
+use crate::i18n::{self, tr};
 use crate::library::{
     self as library, SUPPORTED_AUDIO_EXT, Track, format_duration, scan_directory,
 };
@@ -35,6 +36,11 @@ const UI_SCALE_MAX: f32 = 2.0;
 const UI_SCALE_STEP: f32 = 0.05;
 /// Число ступеней: 0.80, 0.85, …, 2.00 (25 значений).
 const UI_SCALE_STEP_COUNT: u16 = 25;
+
+/// Сколько ждём после последнего применённого шага зума, прежде чем один
+/// раз пересобрать пиксельную сцену под итоговый размер. Нужно, чтобы серия
+/// быстрых изменений масштаба не пересобирала сцену на каждом шаге.
+const SCENE_SETTLE_MS: u64 = 350;
 
 /// Масштаб по индексу ступени. Целочисленная формула не накапливает
 /// погрешность float при последовательных нажатиях.
@@ -98,9 +104,18 @@ impl PlayMode {
 
     fn tooltip(self) -> &'static str {
         match self {
-            PlayMode::Normal => "Без повтора — нажмите, чтобы включить повтор плейлиста",
-            PlayMode::RepeatAll => "Повтор плейлиста — нажмите для повтора одного трека",
-            PlayMode::RepeatOne => "Повтор одного трека — нажмите, чтобы выключить повтор",
+            PlayMode::Normal => tr(
+                "No repeat — click to repeat the playlist",
+                "Без повтора — нажмите, чтобы включить повтор плейлиста",
+            ),
+            PlayMode::RepeatAll => tr(
+                "Repeat playlist — click to repeat one track",
+                "Повтор плейлиста — нажмите для повтора одного трека",
+            ),
+            PlayMode::RepeatOne => tr(
+                "Repeat one track — click to turn repeat off",
+                "Повтор одного трека — нажмите, чтобы выключить повтор",
+            ),
         }
     }
 }
@@ -257,12 +272,12 @@ impl MusicPlayerApp {
     }
 
     /// Применяет ступень масштаба: обновляет реально используемый масштаб и
-    /// замораживает пересборку сцены до окончания перерисовки.
+    /// замораживает пересборку сцены до окончания серии изменений.
     fn apply_ui_scale_step(&mut self, step: u16, ctx: &egui::Context) {
         let step = step.min(UI_SCALE_STEP_COUNT - 1);
         self.applied_ui_scale_step = step;
         self.applied_ui_scale = ui_scale_from_step(step);
-        self.scene_hold_until = Some(Instant::now() + Duration::from_millis(220));
+        self.scene_hold_until = Some(Instant::now() + Duration::from_millis(SCENE_SETTLE_MS));
         self.zoom_apply_at = None;
         self.zoom_gesture_ctrl = false;
         ctx.request_repaint();
@@ -280,6 +295,12 @@ impl MusicPlayerApp {
         // восстанавливаем асинхронно ниже: read_track() читает теги КАЖДОГО
         // файла, и на большой библиотеке это не должно блокировать первый кадр.
         let saved_state = state::load_state();
+
+        // Язык из сохранения; в main он уже выставлен до создания трея, но
+        // здесь повторяем — так `MusicPlayerApp::new` самодостаточен.
+        if let Some(saved) = saved_state.as_ref() {
+            i18n::set(i18n::Lang::from_code(&saved.language));
+        }
 
         // Список путей прошлой сессии держим до конца восстановления:
         // пока треки не прочитаны, сохранять `tracks` нельзя (см.
@@ -446,7 +467,7 @@ impl MusicPlayerApp {
             other => other,
         };
 
-        self.status = "Трек удалён из плейлиста".to_string();
+        self.status = tr("Track removed from playlist", "Трек удалён из плейлиста").to_string();
         // Плейлист изменился — сразу фиксируем, не дожидаясь таймера.
         self.save_state_if_changed();
     }
@@ -481,7 +502,8 @@ impl MusicPlayerApp {
             return;
         }
 
-        let mut dialog = rfd::FileDialog::new().set_title("Выберите папку с музыкой");
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(tr("Choose a music folder", "Выберите папку с музыкой"));
         if let Some(dir) = self.dialog_start_dir() {
             dialog = dialog.set_directory(dir);
         }
@@ -500,8 +522,8 @@ impl MusicPlayerApp {
         }
 
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Выберите аудиофайлы")
-            .add_filter("Аудио", SUPPORTED_AUDIO_EXT);
+            .set_title(tr("Choose audio files", "Выберите аудиофайлы"))
+            .add_filter(tr("Audio", "Аудио"), SUPPORTED_AUDIO_EXT);
         if let Some(dir) = self.dialog_start_dir() {
             dialog = dialog.set_directory(dir);
         }
@@ -565,11 +587,24 @@ impl MusicPlayerApp {
         }
 
         self.status = match (added, rejected_unsupported, rejected_broken) {
-            (0, 0, 0) => "Не удалось добавить файлы".to_string(),
-            (a, 0, 0) => format!("Добавлено файлов: {a}"),
-            (a, u, 0) => format!("Добавлено: {a}, отклонено (не аудио): {u}"),
-            (a, 0, b) => format!("Добавлено: {a}, отклонено (битые): {b}"),
-            (a, u, b) => format!("Добавлено: {a}, отклонено (формат): {u}, отклонено (битые): {b}"),
+            (0, 0, 0) => tr("Could not add files", "Не удалось добавить файлы").to_string(),
+            (a, 0, 0) => format!("{} {a}", tr("Files added:", "Добавлено файлов:")),
+            (a, u, 0) => format!(
+                "{} {a}, {} {u}",
+                tr("Added:", "Добавлено:"),
+                tr("skipped (not audio):", "отклонено (не аудио):")
+            ),
+            (a, 0, b) => format!(
+                "{} {a}, {} {b}",
+                tr("Added:", "Добавлено:"),
+                tr("skipped (broken):", "отклонено (битые):")
+            ),
+            (a, u, b) => format!(
+                "{} {a}, {} {u}, {} {b}",
+                tr("Added:", "Добавлено:"),
+                tr("skipped (format):", "отклонено (формат):"),
+                tr("skipped (broken):", "отклонено (битые):")
+            ),
         };
 
         // Плейлист изменился — сразу пишем state.json, не дожидаясь 30 секунд
@@ -590,7 +625,7 @@ impl MusicPlayerApp {
         self.scan_receiver = Some(rx);
         self.is_scanning = true;
 
-        self.status = "Сканирование библиотеки...".to_string();
+        self.status = tr("Scanning library...", "Сканирование библиотеки...").to_string();
 
         thread::spawn(move || {
             let result = scan_directory(&directory);
@@ -625,13 +660,15 @@ impl MusicPlayerApp {
                         // он играл бы без строки и без автоперехода.
                         self.audio.send(AudioCommand::Stop);
 
-                        self.status = format!("Загружено треков: {}", count);
+                        self.status =
+                            format!("{} {count}", tr("Tracks loaded:", "Загружено треков:"));
                         // Новый плейлист сразу сохраняем: раньше запись
                         // ждала 30-секундного таймера или закрытия окна.
                         self.save_state_if_changed();
                     }
                     Err(err) => {
-                        self.status = format!("Ошибка сканирования: {}", err);
+                        self.status =
+                            format!("{} {err}", tr("Scan error:", "Ошибка сканирования:"));
                     }
                 }
             }
@@ -639,7 +676,11 @@ impl MusicPlayerApp {
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 self.scan_receiver = None;
                 self.is_scanning = false;
-                self.status = "Поток сканирования завершился с ошибкой".to_string();
+                self.status = tr(
+                    "Scan thread failed",
+                    "Поток сканирования завершился с ошибкой",
+                )
+                .to_string();
             }
             None => {}
         }
@@ -674,7 +715,11 @@ impl MusicPlayerApp {
             // Сразу фиксируем восстановленный список на диске.
             self.save_state_if_changed();
             if !self.tracks.is_empty() {
-                self.status = format!("Загружено треков: {}", self.tracks.len());
+                self.status = format!(
+                    "{} {}",
+                    tr("Tracks loaded:", "Загружено треков:"),
+                    self.tracks.len()
+                );
             }
         }
     }
@@ -762,7 +807,7 @@ impl MusicPlayerApp {
                             );
                             ui.add_space(4.0 * vscale);
                             ui.label(
-                                egui::RichText::new("Лёгкий музыкальный плеер")
+                                egui::RichText::new(tr("Music player", "Музыкальный плеер"))
                                     .size(12.5)
                                     .color(MUTED_TEXT),
                             );
@@ -774,7 +819,7 @@ impl MusicPlayerApp {
                             if sidebar_button(
                                 ui,
                                 SidebarIcon::Folder,
-                                "Выбрать папку",
+                                tr("Choose folder", "Выбрать папку"),
                                 button_width,
                                 scale,
                             ) {
@@ -786,7 +831,7 @@ impl MusicPlayerApp {
                             if sidebar_button(
                                 ui,
                                 SidebarIcon::Plus,
-                                "Добавить файлы",
+                                tr("Add files", "Добавить файлы"),
                                 button_width,
                                 scale,
                             ) {
@@ -811,7 +856,7 @@ impl MusicPlayerApp {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
                                     ui.label(
-                                        egui::RichText::new("Сканирование...")
+                                        egui::RichText::new(tr("Scanning...", "Сканирование..."))
                                             .size(13.0)
                                             .color(MUTED_TEXT),
                                     );
@@ -819,7 +864,8 @@ impl MusicPlayerApp {
                             } else {
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Треков в плейлисте: {}",
+                                        "{} {}",
+                                        tr("Tracks in playlist:", "Треков в плейлисте:"),
                                         self.tracks.len()
                                     ))
                                     .color(MUTED_TEXT)
@@ -903,7 +949,7 @@ impl MusicPlayerApp {
         if self.show_settings {
             let mut open = true;
             let mut close_clicked = false;
-            egui::Window::new("Настройки")
+            egui::Window::new(tr("Settings", "Настройки"))
                 .collapsible(false)
                 .resizable(false)
                 .order(egui::Order::Foreground)
@@ -930,8 +976,25 @@ impl MusicPlayerApp {
                     v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(60, 60, 60);
                     v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(70, 70, 70);
 
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr("Language:", "Язык:"));
+                        for lang in i18n::Lang::ALL {
+                            let selected = i18n::current() == lang;
+                            if ui.selectable_label(selected, lang.native_name()).clicked()
+                                && !selected
+                            {
+                                i18n::set(lang);
+                                self.save_state_now();
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+
                     let mut enabled = self.tray_enabled;
-                    if ui.checkbox(&mut enabled, "Сворачивать в трей").changed() {
+                    if ui
+                        .checkbox(&mut enabled, tr("Minimize to tray", "Сворачивать в трей"))
+                        .changed()
+                    {
                         if enabled {
                             // Сразу не включаем — сначала предупреждение.
                             self.pending_tray_warning = true;
@@ -941,7 +1004,7 @@ impl MusicPlayerApp {
                     }
 
                     ui.add_space(8.0);
-                    if ui.button("Закрыть").clicked() {
+                    if ui.button(tr("Close", "Закрыть")).clicked() {
                         close_clicked = true;
                     }
                 });
@@ -952,7 +1015,7 @@ impl MusicPlayerApp {
         }
 
         if self.pending_tray_warning {
-            egui::Window::new("Внимание")
+            egui::Window::new(tr("Warning", "Внимание"))
                 .collapsible(false)
                 .resizable(false)
                 .order(egui::Order::Foreground)
@@ -975,14 +1038,16 @@ impl MusicPlayerApp {
                     v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(60, 60, 60);
                     v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(70, 70, 70);
 
-                    ui.label(
+                    ui.label(tr(
+                        "When minimized to tray, the player keeps running in the \
+                         background. Memory usage may increase. Continue?",
                         "При сворачивании в трей плеер не закрывается, а остаётся \
                          работать в фоне. Потребление ОЗУ может возрасти. \
                          Продолжить?",
-                    );
+                    ));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Да").clicked() {
+                        if ui.button(tr("Yes", "Да")).clicked() {
                             self.tray_enabled = true;
                             // Иконки могло не быть (создание при старте не
                             // удалось) — создаём на лету.
@@ -992,20 +1057,26 @@ impl MusicPlayerApp {
                                 rfd::MessageDialog::new()
                                     .set_level(rfd::MessageLevel::Warning)
                                     .set_title("Endless Dream")
-                                    .set_description(
+                                    .set_description(tr(
+                                        "Could not create the tray icon: Windows returned \
+                                         \"Access denied\" (error 5). This happens when the \
+                                         program runs with reduced integrity (Low IL) — for \
+                                         example, the .exe is in a folder marked as Low or \
+                                         the app runs inside a sandbox. While there is no \
+                                         icon, the close button closes the window.",
                                         "Не удалось создать иконку трея: Windows ответила \
                                          «Отказано в доступе» (ошибка 5). Так бывает, \
                                          когда программа запущена с пониженной \
                                          целостностью (Low IL) — например, .exe лежит в \
                                          папке, помеченной как Low, или запущен внутри \
                                          песочницы. Пока иконки нет, крестик закрывает окно.",
-                                    )
+                                    ))
                                     .show();
                             }
                             self.pending_tray_warning = false;
                             self.save_state_if_changed();
                         }
-                        if ui.button("Отмена").clicked() {
+                        if ui.button(tr("Cancel", "Отмена")).clicked() {
                             self.pending_tray_warning = false;
                         }
                     });
@@ -1028,30 +1099,38 @@ impl MusicPlayerApp {
             (((scene::SCENE_WIDTH as f32 * aspect) / 32.0).round() * 32.0).max(128.0) as u32;
         let key = (scene::SCENE_WIDTH, height);
         if self.scene_texture.is_none() || self.scene_key != key {
-            // Во время зума сцену не пересобираем: она растягивается из
-            // готовой текстуры (пиксель-арт это переживает), а рендер
-            // откладывается до остановки колеса. Иначе каждый шаг масштаба
-            // стоит ~130 мс в debug-сборке.
+            // Во время серии изменений масштаба сцену не пересобираем: она
+            // растягивается из готовой текстуры (пиксель-арт это переживает),
+            // а рендер откладывается до конца серии. Иначе каждый шаг
+            // масштаба стоит ~130 мс в debug-сборке.
+            //
+            // Серия считается незавершённой, пока запланирован ещё один
+            // шаг зума (zoom_apply_at) или не истёк settle-таймер после
+            // последнего применённого шага. Когда оба условия спадают,
+            // ниже выполняется ровно одна пересборка под точный key.
             let now = Instant::now();
-            if let Some(until) = self.scene_hold_until
-                && now < until
-            {
-                if self.scene_texture.is_some() {
+            let zoom_pending = self.zoom_apply_at.is_some_and(|deadline| now < deadline);
+            let hold_active = self.scene_hold_until.is_some_and(|until| now < until);
+            if self.scene_texture.is_some() && (zoom_pending || hold_active) {
+                if let Some(until) = self.scene_hold_until {
                     ctx.request_repaint_after(until.saturating_duration_since(now));
-                    return (
-                        self.scene_texture
-                            .as_ref()
-                            .expect("scene texture checked above")
-                            .clone(),
-                        self.moon_texture
-                            .as_ref()
-                            .expect("scene texture checked above")
-                            .clone(),
-                    );
+                } else if zoom_pending {
+                    // Применение зума само запланирует перерисовку; просим
+                    // кадр, чтобы не ждать следующего ввода.
+                    ctx.request_repaint();
                 }
-            } else {
-                self.scene_hold_until = None;
+                return (
+                    self.scene_texture
+                        .as_ref()
+                        .expect("scene texture checked above")
+                        .clone(),
+                    self.moon_texture
+                        .as_ref()
+                        .expect("scene texture checked above")
+                        .clone(),
+                );
             }
+            self.scene_hold_until = None;
 
             let image = scene::render_space_scene(height);
             self.scene_texture =
@@ -1129,7 +1208,7 @@ impl MusicPlayerApp {
                         ui.painter().text(
                             text_anchor,
                             egui::Align2::CENTER_CENTER,
-                            "Загрузка библиотеки…",
+                            tr("Loading library…", "Загрузка библиотеки…"),
                             egui::FontId::proportional(20.0),
                             MUTED_TEXT,
                         );
@@ -1137,14 +1216,17 @@ impl MusicPlayerApp {
                         ui.painter().text(
                             text_anchor,
                             egui::Align2::CENTER_CENTER,
-                            "Плейлист пуст",
+                            tr("Playlist is empty", "Плейлист пуст"),
                             egui::FontId::proportional(24.0),
                             PRIMARY_TEXT,
                         );
                         ui.painter().text(
                             text_anchor + egui::vec2(0.0, 28.0 * scale),
                             egui::Align2::CENTER_CENTER,
-                            "Выберите папку или добавьте файлы слева",
+                            tr(
+                                "Choose a folder or add files on the left",
+                                "Выберите папку или добавьте файлы слева",
+                            ),
                             egui::FontId::proportional(15.0),
                             MUTED_TEXT,
                         );
@@ -1259,26 +1341,38 @@ impl MusicPlayerApp {
                                 header.col(|_ui| {});
                                 header.col(|ui| {
                                     ui.add(
-                                        egui::Label::new(table_header_text("Название", scale))
-                                            .truncate(),
+                                        egui::Label::new(table_header_text(
+                                            tr("Title", "Название"),
+                                            scale,
+                                        ))
+                                        .truncate(),
                                     );
                                 });
                                 header.col(|ui| {
                                     ui.add(
-                                        egui::Label::new(table_header_text("Исполнитель", scale))
-                                            .truncate(),
+                                        egui::Label::new(table_header_text(
+                                            tr("Artist", "Исполнитель"),
+                                            scale,
+                                        ))
+                                        .truncate(),
                                     );
                                 });
                                 header.col(|ui| {
                                     ui.add(
-                                        egui::Label::new(table_header_text("Альбом", scale))
-                                            .truncate(),
+                                        egui::Label::new(table_header_text(
+                                            tr("Album", "Альбом"),
+                                            scale,
+                                        ))
+                                        .truncate(),
                                     );
                                 });
                                 header.col(|ui| {
                                     ui.add(
-                                        egui::Label::new(table_header_text("Время", scale))
-                                            .truncate(),
+                                        egui::Label::new(table_header_text(
+                                            tr("Time", "Время"),
+                                            scale,
+                                        ))
+                                        .truncate(),
                                     );
                                 });
                                 header.col(|_ui| {});
@@ -1430,8 +1524,10 @@ impl MusicPlayerApp {
                                                 if delete_button.clicked() {
                                                     delete_index = Some(index);
                                                 }
-                                                delete_button
-                                                    .on_hover_text("Удалить трек из плейлиста");
+                                                delete_button.on_hover_text(tr(
+                                                    "Remove track from playlist",
+                                                    "Удалить трек из плейлиста",
+                                                ));
                                             },
                                         );
                                     });
@@ -1578,7 +1674,12 @@ impl MusicPlayerApp {
                             .current_track
                             .and_then(|index| self.tracks.get(index))
                             .map(|track| (track.title.clone(), track.artist.clone()))
-                            .unwrap_or_else(|| ("Трек не выбран".to_string(), String::new()));
+                            .unwrap_or_else(|| {
+                                (
+                                    tr("No track selected", "Трек не выбран").to_string(),
+                                    String::new(),
+                                )
+                            });
 
                         info.add(
                             egui::Label::new(
@@ -1767,7 +1868,11 @@ impl MusicPlayerApp {
         show_percent: bool,
         max_slider: f32,
     ) {
-        let rect = rect.round_ui();
+        let mut rect = rect.round_ui();
+        // Небольшой отступ слева: динамик и ползунок не должны визуально
+        // прилипать к кнопке повтора. Справа зона остаётся прижатой к краю.
+        let left_inset = (14.0 * layout_scale).min(rect.width() * 0.2);
+        rect.min.x += left_inset;
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(rect)
@@ -1923,7 +2028,7 @@ impl MusicPlayerApp {
                         egui::pos2(content.right() - volume_width, controls_rect.top()),
                         egui::vec2(volume_width, controls_rect.height()),
                     );
-                    self.paint_volume(ui, right_rect, layout_scale, false, 160.0 * layout_scale);
+                    self.paint_volume(ui, right_rect, layout_scale, false, 140.0 * layout_scale);
                 } else {
                     // Один ряд: слева и справа ровно по половине свободного
                     // места, транспорт — точно по центру панели.
@@ -1951,7 +2056,7 @@ impl MusicPlayerApp {
                         &audio_state,
                     );
                     self.paint_transport(ui, center_rect, layout_scale, audio_state.is_playing);
-                    self.paint_volume(ui, right_rect, layout_scale, true, 240.0 * layout_scale);
+                    self.paint_volume(ui, right_rect, layout_scale, true, 200.0 * layout_scale);
                 }
 
                 ui.advance_cursor_after_rect(content);
@@ -2806,9 +2911,9 @@ fn play_pause_button(ui: &mut egui::Ui, playing: bool, size: f32) -> bool {
     }
 
     let label = if playing {
-        "Пауза"
+        tr("Pause", "Пауза")
     } else {
-        "Воспроизвести"
+        tr("Play", "Воспроизвести")
     };
     response.on_hover_text(label).clicked()
 }
@@ -2876,9 +2981,9 @@ fn skip_button(ui: &mut egui::Ui, forward: bool, size: f32) -> bool {
     }
 
     let label = if forward {
-        "Следующий трек"
+        tr("Next track", "Следующий трек")
     } else {
-        "Предыдущий трек"
+        tr("Previous track", "Предыдущий трек")
     };
     response.on_hover_text(label).clicked()
 }
@@ -3239,7 +3344,9 @@ fn sidebar_gear_button(ui: &mut egui::Ui, scale: f32) -> bool {
 
     draw_gear_icon(ui.painter(), rect.center(), size * 0.8, color);
 
-    response.on_hover_text("Настройки").clicked()
+    response
+        .on_hover_text(tr("Settings", "Настройки"))
+        .clicked()
 }
 fn draw_gear_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: egui::Color32) {
     let cell = size / 14.0;

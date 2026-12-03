@@ -4,6 +4,7 @@
 mod util;
 
 mod audio;
+mod i18n;
 mod library;
 mod state;
 mod ui;
@@ -213,11 +214,11 @@ fn load_window_icon(bytes: &[u8]) -> Option<egui::IconData> {
 
 /// Создаёт меню и сам TrayIcon. Вызывается в подходящем для платформы потоке.
 fn build_tray(icon: Icon) -> Result<(tray_icon::TrayIcon, TrayMenuIds, MenuItem), String> {
-    let show_item = MenuItem::new("Показать", true, None);
-    let play_pause_item = MenuItem::new("Play", true, None);
-    let next_item = MenuItem::new("Next", true, None);
-    let prev_item = MenuItem::new("Prev", true, None);
-    let quit_item = MenuItem::new("Выход", true, None);
+    let show_item = MenuItem::new(i18n::tr("Show", "Показать"), true, None);
+    let play_pause_item = MenuItem::new(i18n::tr("Play", "Играть"), true, None);
+    let next_item = MenuItem::new(i18n::tr("Next", "Следующий"), true, None);
+    let prev_item = MenuItem::new(i18n::tr("Prev", "Предыдущий"), true, None);
+    let quit_item = MenuItem::new(i18n::tr("Quit", "Выход"), true, None);
 
     let ids = TrayMenuIds {
         show: show_item.id().clone(),
@@ -571,6 +572,12 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
     };
+
+    // Язык нужен ещё до создания трея: его пункты меню строятся сразу.
+    // Файл состояния крошечный, повторное чтение в UI незаметно.
+    if let Some(saved) = state::load_state() {
+        i18n::set(i18n::Lang::from_code(&saved.language));
+    }
 
     let wake_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
     // Запросы из трея (меню и клики по иконке) копятся здесь и применяются

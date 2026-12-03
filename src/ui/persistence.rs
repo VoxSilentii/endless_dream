@@ -49,7 +49,7 @@ fn snapshot_for_save(
     // Защита от рассинхронизации: приложение не должно остаться без
     // активного плейлиста, но если это случилось — не теряем треки.
     let active = if playlists_out.is_empty() {
-        playlists_out.push(Playlist::new(state::DEFAULT_PLAYLIST_NAME, Vec::new()));
+        playlists_out.push(Playlist::empty());
         0
     } else {
         active_playlist.min(playlists_out.len() - 1)
@@ -65,6 +65,7 @@ fn snapshot_for_save(
         tray_enabled: settings.tray_enabled,
         volume: settings.volume,
         ui_scale: settings.ui_scale,
+        language: crate::i18n::current().code().to_owned(),
         last_opened_dir: settings.last_opened_dir.map(Path::to_path_buf),
         tray_panel_pos: settings.tray_panel_pos,
     })

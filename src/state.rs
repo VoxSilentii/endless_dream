@@ -25,17 +25,12 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::i18n::tr;
 use crate::library::{self, Track};
 
-/// Имя плейлиста по умолчанию (первый запуск и миграция старого файла).
-///
-/// Все автоимена идут по одной схеме «Плейлист N», чтобы первый плейлист
-/// не выделялся из остальных.
-pub const DEFAULT_PLAYLIST_NAME: &str = "Плейлист 1";
-
 /// Имя, которым старые версии называли единственный плейлист. При загрузке
-/// заменяется на «Плейлист N» — иначе главный список выглядел бы иначе,
-/// чем созданные пользователем.
+/// заменяется на автоимя — иначе главный список выглядел бы иначе, чем
+/// созданные пользователем.
 const LEGACY_DEFAULT_PLAYLIST_NAME: &str = "Мой плейлист";
 
 /// Плейлист в том виде, в каком он хранится на диске и в памяти плеера.
@@ -61,7 +56,7 @@ impl Playlist {
 
     /// Пустой плейлист по умолчанию (первый запуск).
     pub fn empty() -> Self {
-        Self::new(DEFAULT_PLAYLIST_NAME, Vec::new())
+        Self::new(first_free_playlist_name(&[], usize::MAX), Vec::new())
     }
 }
 
@@ -88,6 +83,9 @@ pub struct SavedState {
     pub volume: f32,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    /// Язык интерфейса: `"en"` (по умолчанию) или `"ru"`.
+    #[serde(default = "default_language")]
+    pub language: String,
     /// Последняя папка, открытая в диалоге выбора файлов/папки.
     #[serde(default)]
     pub last_opened_dir: Option<PathBuf>,
@@ -111,7 +109,7 @@ impl SavedState {
         } else if !self.track_paths.is_empty() {
             (
                 vec![Playlist::new(
-                    DEFAULT_PLAYLIST_NAME,
+                    first_free_playlist_name(&[], usize::MAX),
                     self.track_paths.clone(),
                 )],
                 0,
@@ -140,9 +138,10 @@ fn normalize_playlist_names(playlists: &mut [Playlist]) {
 }
 
 fn first_free_playlist_name(playlists: &[Playlist], skip: usize) -> String {
+    let stem = crate::i18n::tr("Playlist", "Плейлист");
     let mut number = 1;
     loop {
-        let candidate = format!("Плейлист {number}");
+        let candidate = format!("{stem} {number}");
         let taken = playlists
             .iter()
             .enumerate()
@@ -163,6 +162,10 @@ fn default_volume() -> f32 {
 
 fn default_ui_scale() -> f32 {
     1.0
+}
+
+fn default_language() -> String {
+    crate::i18n::Lang::En.code().to_owned()
 }
 
 /// Имя папки приложения в конфиг-каталоге пользователя.
@@ -259,7 +262,11 @@ fn load_state_from(path: &Path) -> Option<SavedState> {
         Ok(state) => Some(state),
         Err(error) => {
             eprintln!(
-                "Файл состояния '{}' повреждён или несовместим ({error}) — игнорирую.",
+                "{} '{}' ({error})",
+                tr(
+                    "State file is corrupted or incompatible — ignoring:",
+                    "Файл состояния повреждён или несовместим — игнорирую:"
+                ),
                 path.display()
             );
             None
@@ -270,8 +277,13 @@ fn load_state_from(path: &Path) -> Option<SavedState> {
 /// Сохраняет состояние на диск, создавая директорию при необходимости.
 /// Никогда не паникует при ошибке I/O — возвращает `Err(String)`.
 pub fn save_state(state: &SavedState) -> Result<(), String> {
-    let path = state_file_path()
-        .ok_or_else(|| "не удалось определить домашний каталог пользователя".to_string())?;
+    let path = state_file_path().ok_or_else(|| {
+        tr(
+            "could not determine the user's home directory",
+            "не удалось определить домашний каталог пользователя",
+        )
+        .to_string()
+    })?;
 
     match save_state_to(&path, state) {
         Ok(()) => Ok(()),
@@ -292,12 +304,23 @@ pub fn save_state(state: &SavedState) -> Result<(), String> {
 fn save_state_to(path: &Path, state: &SavedState) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
-            format!("не удалось создать каталог '{}': {error}", parent.display())
+            format!(
+                "{} '{}': {error}",
+                tr("could not create directory", "не удалось создать каталог"),
+                parent.display()
+            )
         })?;
     }
 
-    let json = serde_json::to_string_pretty(state)
-        .map_err(|error| format!("не удалось сериализовать состояние: {error}"))?;
+    let json = serde_json::to_string_pretty(state).map_err(|error| {
+        format!(
+            "{}: {error}",
+            tr(
+                "could not serialize state",
+                "не удалось сериализовать состояние"
+            )
+        )
+    })?;
 
     // Сначала атомарно: временный файл и замена. Обрыв питания или
     // завершение процесса посреди записи не оставит усечённый state.json.
@@ -312,14 +335,24 @@ fn save_state_to(path: &Path, state: &SavedState) -> Result<(), String> {
     // Создание временного файла недоступно (песочница, политики папок):
     // пишем прямо в state.json, как исходная версия. Лучше неатомарная
     // запись, чем молча потерянный плейлист.
-    fs::write(path, json)
-        .map_err(|error| format!("не удалось записать файл '{}': {error}", path.display()))
+    fs::write(path, json).map_err(|error| {
+        format!(
+            "{} '{}': {error}",
+            tr("could not write file", "не удалось записать файл"),
+            path.display()
+        )
+    })
 }
 
 /// Заменяет `target` содержимым `temp`, перезаписывая существующий файл.
 fn replace_file(temp: &Path, target: &Path) -> Result<(), String> {
-    fs::rename(temp, target)
-        .map_err(|error| format!("не удалось заменить файл '{}': {error}", target.display()))
+    fs::rename(temp, target).map_err(|error| {
+        format!(
+            "{} '{}': {error}",
+            tr("could not replace file", "не удалось заменить файл"),
+            target.display()
+        )
+    })
 }
 
 /// Восстанавливает треки по сохранённым путям, отдавая их по одному.
@@ -342,8 +375,8 @@ pub fn for_each_restored_track(paths: &[PathBuf], mut on_track: impl FnMut(Track
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_PLAYLIST_NAME, LEGACY_DEFAULT_PLAYLIST_NAME, Playlist, SavedState, load_state_from,
-        next_playlist_name, replace_file, save_state_to,
+        LEGACY_DEFAULT_PLAYLIST_NAME, Playlist, SavedState, load_state_from, next_playlist_name,
+        replace_file, save_state_to,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -392,6 +425,7 @@ mod tests {
             tray_enabled: true,
             volume: 0.5,
             ui_scale: 1.25,
+            language: "ru".to_owned(),
             last_opened_dir: Some(PathBuf::from("C:\\music")),
             tray_panel_pos: Some([100.0, 200.0]),
         };
@@ -406,6 +440,7 @@ mod tests {
         assert_eq!(loaded.tray_enabled, state.tray_enabled);
         assert_eq!(loaded.volume, state.volume);
         assert_eq!(loaded.ui_scale, state.ui_scale);
+        assert_eq!(loaded.language, state.language);
         assert_eq!(loaded.last_opened_dir, state.last_opened_dir);
         assert_eq!(loaded.tray_panel_pos, state.tray_panel_pos);
 
@@ -423,6 +458,7 @@ mod tests {
             tray_enabled: false,
             volume: 0.7,
             ui_scale: 1.0,
+            language: "en".to_owned(),
             last_opened_dir: None,
             tray_panel_pos: None,
         };
@@ -430,7 +466,7 @@ mod tests {
         let (playlists, active) = state.normalized_playlists();
         assert_eq!(active, 0);
         assert_eq!(playlists.len(), 1);
-        assert_eq!(playlists[0].name, DEFAULT_PLAYLIST_NAME);
+        assert_eq!(playlists[0].name, "Playlist 1");
         assert_eq!(
             playlists[0].track_paths,
             vec![PathBuf::from("a.mp3"), PathBuf::from("b.mp3")]
@@ -447,6 +483,7 @@ mod tests {
             tray_enabled: false,
             volume: 0.7,
             ui_scale: 1.0,
+            language: "en".to_owned(),
             last_opened_dir: None,
             tray_panel_pos: None,
         };
@@ -465,6 +502,7 @@ mod tests {
             tray_enabled: false,
             volume: 0.7,
             ui_scale: 1.0,
+            language: "en".to_owned(),
             last_opened_dir: None,
             tray_panel_pos: None,
         };
@@ -473,7 +511,7 @@ mod tests {
         assert_eq!(active, 0);
         assert_eq!(playlists.len(), 1);
         assert!(playlists[0].track_paths.is_empty());
-        assert_eq!(playlists[0].name, DEFAULT_PLAYLIST_NAME);
+        assert_eq!(playlists[0].name, "Playlist 1");
     }
 
     /// Старое имя «Мой плейлист» больше не используется: при загрузке оно
@@ -490,23 +528,24 @@ mod tests {
             tray_enabled: false,
             volume: 0.7,
             ui_scale: 1.0,
+            language: "en".to_owned(),
             last_opened_dir: None,
             tray_panel_pos: None,
         };
 
         let (playlists, _) = state.normalized_playlists();
-        assert_eq!(playlists[0].name, "Плейлист 1");
+        assert_eq!(playlists[0].name, "Playlist 1");
         assert_eq!(playlists[1].name, "Плейлист 2");
     }
 
     #[test]
     fn next_playlist_name_fills_first_free_number() {
         let playlists = vec![
-            Playlist::new("Плейлист 1", Vec::new()),
-            Playlist::new("Плейлист 3", Vec::new()),
+            Playlist::new("Playlist 1", Vec::new()),
+            Playlist::new("Playlist 3", Vec::new()),
         ];
 
-        assert_eq!(next_playlist_name(&playlists), "Плейлист 2");
-        assert_eq!(next_playlist_name(&[]), "Плейлист 1");
+        assert_eq!(next_playlist_name(&playlists), "Playlist 2");
+        assert_eq!(next_playlist_name(&[]), "Playlist 1");
     }
 }

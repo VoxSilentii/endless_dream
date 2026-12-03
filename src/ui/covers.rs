@@ -121,7 +121,8 @@ fn load_cover(path: &Path) -> Option<CoverImage> {
     let bytes = library::read_cover(path)?;
     if bytes.len() > MAX_COVER_BYTES {
         eprintln!(
-            "Обложка пропущена: {} байт превышает лимит {MAX_COVER_BYTES}",
+            "{} {} > {MAX_COVER_BYTES}",
+            crate::i18n::tr("Cover skipped:", "Обложка пропущена:"),
             bytes.len()
         );
         return None;

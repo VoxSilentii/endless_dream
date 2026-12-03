@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use lofty::Picture;
 use lofty::{Accessor, AudioFile, ItemKey, TaggedFileExt, read_from_path};
 use std::path::{Path, PathBuf};
@@ -58,12 +59,22 @@ fn is_supported_audio(path: &Path) -> bool {
 }
 
 pub fn scan_directory(directory: &Path) -> Result<Vec<Track>, String> {
-    let root = directory
-        .canonicalize()
-        .map_err(|err| format!("Не удалось открыть директорию: {err}"))?;
+    let root = directory.canonicalize().map_err(|err| {
+        format!(
+            "{} {err}",
+            tr(
+                "Could not open directory:",
+                "Не удалось открыть директорию:"
+            )
+        )
+    })?;
 
     if !root.is_dir() {
-        return Err("Указанный путь не является директорией".to_string());
+        return Err(tr(
+            "The specified path is not a directory",
+            "Указанный путь не является директорией",
+        )
+        .to_string());
     }
 
     let mut tracks = Vec::new();
@@ -168,7 +179,7 @@ pub fn read_track(path: &Path) -> Result<Track, String> {
     let file_name = path
         .file_stem()
         .and_then(|name| name.to_str())
-        .unwrap_or("Unknown")
+        .unwrap_or(tr("Unknown", "Неизвестно"))
         .to_string();
 
     // Большие файлы не парсим: lofty читает их секундами (17-18 с на 415 MB)
@@ -179,14 +190,15 @@ pub fn read_track(path: &Path) -> Result<Track, String> {
         return Ok(Track {
             path: path.to_path_buf(),
             title: file_name,
-            artist: "Unknown Artist".to_string(),
-            album: "Unknown Album".to_string(),
+            artist: tr("Unknown Artist", "Неизвестный исполнитель").to_string(),
+            album: tr("Unknown Album", "Неизвестный альбом").to_string(),
             duration: Duration::ZERO, // UI покажет "—:—"
             replay_gain: 1.0,
         });
     }
 
-    let tagged_file = read_from_path(path).map_err(|err| format!("Ошибка чтения тегов: {err}"))?;
+    let tagged_file = read_from_path(path)
+        .map_err(|err| format!("{} {err}", tr("Tag read error:", "Ошибка чтения тегов:")))?;
 
     let duration = tagged_file.properties().duration();
     let tag = tagged_file
@@ -194,8 +206,8 @@ pub fn read_track(path: &Path) -> Result<Track, String> {
         .or_else(|| tagged_file.first_tag());
 
     let mut title = file_name;
-    let mut artist = "Unknown Artist".to_string();
-    let mut album = "Unknown Album".to_string();
+    let mut artist = tr("Unknown Artist", "Неизвестный исполнитель").to_string();
+    let mut album = tr("Unknown Album", "Неизвестный альбом").to_string();
     let mut replay_gain = 1.0_f32;
 
     if let Some(tag) = tag {

@@ -10,6 +10,7 @@
 
 use super::MusicPlayerApp;
 use crate::audio::AudioCommand;
+use crate::i18n::tr;
 use crate::state::{self, Playlist, next_playlist_name};
 use eframe::egui;
 use std::path::PathBuf;
@@ -94,7 +95,7 @@ impl MusicPlayerApp {
         self.active_playlist = index;
         let name = self.playlists[index].name.clone();
         self.start_restore(index);
-        self.status = format!("Плейлист: {name}");
+        self.status = format!("{} {name}", tr("Playlist:", "Плейлист:"));
         // Если плейлист пуст, восстановления не будет — фиксируем смену
         // активного индекса сразу. Во время загрузки вызов сам себя пропустит.
         self.save_state_if_changed();
@@ -137,7 +138,7 @@ impl MusicPlayerApp {
             self.playlists.push(Playlist::empty());
             self.active_playlist = 0;
             self.stop_and_clear_loaded();
-            self.status = "Плейлист удалён".to_string();
+            self.status = tr("Playlist deleted", "Плейлист удалён").to_string();
             self.save_state_if_changed();
             return;
         }
@@ -150,7 +151,7 @@ impl MusicPlayerApp {
             self.stop_and_clear_loaded();
             let name = self.playlists[self.active_playlist].name.clone();
             self.start_restore(self.active_playlist);
-            self.status = format!("Плейлист: {name}");
+            self.status = format!("{} {name}", tr("Playlist:", "Плейлист:"));
             self.save_state_if_changed();
         } else {
             self.save_state_if_changed();
@@ -167,7 +168,7 @@ impl MusicPlayerApp {
         let mut create = false;
 
         ui.label(
-            egui::RichText::new("Плейлисты")
+            egui::RichText::new(tr("Playlists", "Плейлисты"))
                 .size(14.0 * scale)
                 .color(super::MUTED_TEXT),
         );
@@ -211,11 +212,14 @@ impl MusicPlayerApp {
                 switch_to = Some(index);
             }
             response.context_menu(|ui| {
-                if ui.button("Переименовать").clicked() {
+                if ui.button(tr("Rename", "Переименовать")).clicked() {
                     rename_index = Some(index);
                     ui.close();
                 }
-                if ui.button("Удалить плейлист").clicked() {
+                if ui
+                    .button(tr("Delete playlist", "Удалить плейлист"))
+                    .clicked()
+                {
                     delete_index = Some(index);
                     ui.close();
                 }
@@ -228,7 +232,9 @@ impl MusicPlayerApp {
         if ui
             .add_enabled(
                 !locked,
-                egui::Button::new(egui::RichText::new("+ Плейлист").size(15.0 * scale)),
+                egui::Button::new(
+                    egui::RichText::new(tr("+ Playlist", "+ Плейлист")).size(15.0 * scale),
+                ),
             )
             .clicked()
         {
@@ -239,7 +245,7 @@ impl MusicPlayerApp {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(
-                    egui::RichText::new("Загрузка...")
+                    egui::RichText::new(tr("Loading...", "Загрузка..."))
                         .size(13.0 * scale)
                         .color(super::MUTED_TEXT),
                 );
@@ -305,7 +311,7 @@ impl MusicPlayerApp {
         let mut cancel = false;
         let mut open = true;
 
-        egui::Window::new("Переименовать плейлист")
+        egui::Window::new(tr("Rename playlist", "Переименовать плейлист"))
             .id(egui::Id::new("rename_playlist_window"))
             .open(&mut open)
             .collapsible(false)
@@ -316,7 +322,7 @@ impl MusicPlayerApp {
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.rename_buffer)
                         .desired_width(260.0 * scale)
-                        .hint_text("Название плейлиста"),
+                        .hint_text(tr("Playlist name", "Название плейлиста")),
                 );
                 if self.rename_focus_pending {
                     response.request_focus();
@@ -330,12 +336,12 @@ impl MusicPlayerApp {
                 ui.horizontal(|ui| {
                     let can_save = !self.rename_buffer.trim().is_empty();
                     if ui
-                        .add_enabled(can_save, egui::Button::new("Сохранить"))
+                        .add_enabled(can_save, egui::Button::new(tr("Save", "Сохранить")))
                         .clicked()
                     {
                         commit = true;
                     }
-                    if ui.button("Отмена").clicked() {
+                    if ui.button(tr("Cancel", "Отмена")).clicked() {
                         cancel = true;
                     }
                 });

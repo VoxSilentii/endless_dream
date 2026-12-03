@@ -22,6 +22,7 @@
 
 use super::MusicPlayerApp;
 use crate::audio::{AudioCommand, AudioState};
+use crate::i18n::tr;
 use crate::{TrayRequest, TrayRequests, enqueue_tray_request, get_wake_ctx};
 use eframe::egui;
 use std::sync::{Arc, Mutex};
@@ -235,9 +236,9 @@ impl MusicPlayerApp {
     /// отсекает повторы, а панель перерисовывается только при изменении.
     pub(super) fn sync_tray_status(&mut self, ctx: &egui::Context, audio_state: &AudioState) {
         let play_pause_text = if audio_state.is_playing {
-            "Pause"
+            tr("Pause", "Пауза")
         } else {
-            "Play"
+            tr("Play", "Играть")
         };
         let tooltip = self.current_track_label();
         let (title, artist) = self.current_track_parts();
@@ -267,7 +268,10 @@ impl MusicPlayerApp {
     fn current_track_parts(&self) -> (String, String) {
         match self.current_track.and_then(|index| self.tracks.get(index)) {
             Some(track) => (track.title.clone(), track.artist.clone()),
-            None => ("Ничего не играет".to_owned(), String::new()),
+            None => (
+                tr("Nothing playing", "Ничего не играет").to_owned(),
+                String::new(),
+            ),
         }
     }
 
@@ -523,7 +527,10 @@ fn volume_control(ui: &mut egui::Ui) -> (egui::Response, Option<f32>) {
     if response.hovered() || response.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
-    let response = response.on_hover_text("Громкость — перетащите ползунок");
+    let response = response.on_hover_text(tr(
+        "Volume — drag the slider",
+        "Громкость — перетащите ползунок",
+    ));
 
     // Геометрия дорожки в пикселях арта — та же, что у нарисованного ползунка.
     let (track_left, track_right) = (VOLUME_TRACK.0 as f32, VOLUME_TRACK.2 as f32);
