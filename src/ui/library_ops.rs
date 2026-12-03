@@ -1,0 +1,327 @@
+//! Операции с содержимым библиотеки: диалоги выбора, импорт, сканирование
+//! и применение фонового восстановления.
+//!
+//! Модуль — потомок `ui`, поэтому работает с приватными полями
+//! `MusicPlayerApp`. Смена самих плейлистов остаётся в `playlists.rs`,
+//! а сохранение снимка — в `persistence.rs`.
+
+use super::MusicPlayerApp;
+use crate::audio::AudioCommand;
+use crate::i18n::tr;
+use crate::library::{self as library, SUPPORTED_AUDIO_EXT, scan_directory};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+
+impl MusicPlayerApp {
+    /// Удаляет трек из плейлиста и корректирует индексы текущего/выбранного трека.
+    pub(super) fn delete_track(&mut self, index: usize) {
+        if index >= self.tracks.len() {
+            return;
+        }
+
+        let removed_current = self.current_track == Some(index);
+        let removed_selected = self.selected_track == Some(index);
+        let removed_path = self.tracks[index].path.clone();
+        self.cover_textures.remove(&removed_path);
+
+        if removed_current {
+            self.audio.send(AudioCommand::Stop);
+        }
+
+        self.tracks.remove(index);
+
+        self.current_track = match self.current_track {
+            Some(_) if removed_current => None,
+            Some(current) if current > index => Some(current - 1),
+            other => other,
+        };
+
+        self.selected_track = match self.selected_track {
+            Some(_) if removed_selected => None,
+            Some(selected) if selected > index => Some(selected - 1),
+            other => other,
+        };
+
+        self.status = tr("Track removed from playlist", "Трек удалён из плейлиста").to_string();
+        // Плейлист изменился — сразу фиксируем, не дожидаясь таймера.
+        self.save_state_if_changed();
+    }
+
+    // ---------- Выбор файлов/папок ----------
+
+    /// Папка, с которой открывать диалог: последняя выбранная, иначе папка
+    /// первого трека плейлиста. Несуществующие пути пропускаем.
+    fn dialog_start_dir(&self) -> Option<PathBuf> {
+        self.last_opened_dir
+            .as_ref()
+            .filter(|dir| dir.is_dir())
+            .cloned()
+            .or_else(|| {
+                self.tracks
+                    .first()
+                    .and_then(|track| track.path.parent())
+                    .filter(|dir| dir.is_dir())
+                    .map(|dir| dir.to_path_buf())
+            })
+    }
+
+    /// Запоминает папку, выбранную в диалоге, и сразу пишет её в state.json.
+    fn remember_opened_dir(&mut self, dir: &Path) {
+        self.last_opened_dir = Some(dir.to_path_buf());
+        self.save_state_if_changed();
+    }
+
+    /// Выбор папки через системный диалог.
+    pub(super) fn choose_directory(&mut self) {
+        if self.is_scanning {
+            return;
+        }
+
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(tr("Choose a music folder", "Выберите папку с музыкой"));
+        if let Some(dir) = self.dialog_start_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+
+        if let Some(directory) = dialog.pick_folder() {
+            self.remember_opened_dir(&directory);
+            self.start_scan(directory);
+        }
+    }
+
+    /// Выбор отдельных аудиофайлов через системный диалог (с фильтром).
+    pub(super) fn choose_files(&mut self) {
+        // Результат сканирования заменит плейлист целиком и сотрёт добавленное.
+        if self.is_scanning {
+            return;
+        }
+
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(tr("Choose audio files", "Выберите аудиофайлы"))
+            .add_filter(tr("Audio", "Аудио"), SUPPORTED_AUDIO_EXT);
+        if let Some(dir) = self.dialog_start_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+
+        if let Some(paths) = dialog.pick_files() {
+            if let Some(parent) = paths.first().and_then(|path| path.parent()) {
+                self.remember_opened_dir(parent);
+            }
+            self.add_files(paths);
+        }
+    }
+
+    /// Добавляет выбранные файлы в конец текущего плейлиста, не затирая старые.
+    fn add_files(&mut self, paths: Vec<PathBuf>) {
+        // Пользователь уже выбрал файлы: докатывать старый плейлист в текущую
+        // сессию не нужно, но недосчитанные пути прошлой сессии сохраняем —
+        // иначе они пропадут из state.json навсегда.
+        self.finalize_restore();
+        self.restore_receiver = None;
+        let mut added = 0usize;
+        let mut rejected_unsupported = 0usize;
+        let mut rejected_broken = 0usize;
+
+        for path in paths {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !SUPPORTED_AUDIO_EXT.contains(&ext.as_str()) {
+                rejected_unsupported += 1;
+                continue;
+            }
+
+            match library::read_track(&path) {
+                Ok(track) => {
+                    // Дубликат — либо тот же файл (путь совпадает), либо
+                    // другой файл с теми же тегами (название/исполнитель/
+                    // альбом/длительность). Такие треки пропускаем.
+                    if self.tracks.iter().any(|t| {
+                        t.path == track.path
+                            || (t.title == track.title
+                                && t.artist == track.artist
+                                && t.album == track.album
+                                && t.duration == track.duration)
+                    }) {
+                        continue;
+                    }
+
+                    // Файл стал доступен — убираем его из недоступных, чтобы
+                    // не сохранить один путь дважды.
+                    self.missing_playlist_paths
+                        .retain(|missing| missing != &track.path);
+                    self.tracks.push(track);
+                    added += 1;
+                }
+                Err(_) => {
+                    rejected_broken += 1;
+                }
+            }
+        }
+
+        self.status = match (added, rejected_unsupported, rejected_broken) {
+            (0, 0, 0) => tr("Could not add files", "Не удалось добавить файлы").to_string(),
+            (a, 0, 0) => format!("{} {a}", tr("Files added:", "Добавлено файлов:")),
+            (a, u, 0) => format!(
+                "{} {a}, {} {u}",
+                tr("Added:", "Добавлено:"),
+                tr("skipped (not audio):", "отклонено (не аудио):")
+            ),
+            (a, 0, b) => format!(
+                "{} {a}, {} {b}",
+                tr("Added:", "Добавлено:"),
+                tr("skipped (broken):", "отклонено (битые):")
+            ),
+            (a, u, b) => format!(
+                "{} {a}, {} {u}, {} {b}",
+                tr("Added:", "Добавлено:"),
+                tr("skipped (format):", "отклонено (формат):"),
+                tr("skipped (broken):", "отклонено (битые):")
+            ),
+        };
+
+        // Плейлист изменился — сразу пишем state.json, не дожидаясь 30 секунд
+        // и не полагаясь на закрытие окна.
+        self.save_state_if_changed();
+    }
+
+    /// Запуск сканирования в отдельном потоке.
+    fn start_scan(&mut self, directory: PathBuf) {
+        // Сканирование заменит плейлист целиком — фоновое восстановление
+        // старого списка больше не нужно. Недосчитанные пути держим до
+        // успешного результата: если сканирование упадёт, плейлист цел.
+        self.finalize_restore();
+        self.restore_receiver = None;
+
+        let (tx, rx) = mpsc::channel();
+
+        self.scan_receiver = Some(rx);
+        self.is_scanning = true;
+
+        self.status = tr("Scanning library...", "Сканирование библиотеки...").to_string();
+
+        thread::spawn(move || {
+            let result = scan_directory(&directory);
+            let _ = tx.send(result);
+        });
+    }
+
+    /// Проверка результата сканирования.
+    pub(super) fn update_scan(&mut self) {
+        let result = self
+            .scan_receiver
+            .as_ref()
+            .map(|receiver| receiver.try_recv());
+
+        match result {
+            Some(Ok(scan_result)) => {
+                self.scan_receiver = None;
+                self.is_scanning = false;
+
+                match scan_result {
+                    Ok(tracks) => {
+                        let count = tracks.len();
+
+                        self.tracks = tracks;
+                        self.cover_textures.clear();
+                        self.selected_track = None;
+                        self.current_track = None;
+                        // Новый плейлист заменил старый целиком: недоступные
+                        // пути прошлой сессии больше не нужны.
+                        self.missing_playlist_paths.clear();
+                        // Старый трек в новом списке отсутствует — без Stop
+                        // он играл бы без строки и без автоперехода.
+                        self.audio.send(AudioCommand::Stop);
+
+                        self.status =
+                            format!("{} {count}", tr("Tracks loaded:", "Загружено треков:"));
+                        // Новый плейлист сразу сохраняем: раньше запись
+                        // ждала 30-секундного таймера или закрытия окна.
+                        self.save_state_if_changed();
+                    }
+                    Err(err) => {
+                        self.status =
+                            format!("{} {err}", tr("Scan error:", "Ошибка сканирования:"));
+                    }
+                }
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) => {}
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.scan_receiver = None;
+                self.is_scanning = false;
+                self.status = tr(
+                    "Scan thread failed",
+                    "Поток сканирования завершился с ошибкой",
+                )
+                .to_string();
+            }
+            None => {}
+        }
+    }
+
+    /// Проверка результата фонового восстановления треков из прошлой сессии.
+    /// Отдельный канал от сканирования — не мешает обычному выбору папки.
+    pub(super) fn update_restore(&mut self) {
+        if self.restore_receiver.is_none() {
+            return;
+        }
+
+        let mut finished = false;
+
+        if let Some(receiver) = &self.restore_receiver {
+            loop {
+                match receiver.try_recv() {
+                    Ok(track) => {
+                        self.tracks.push(track);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if finished {
+            self.restore_receiver = None;
+            self.finalize_restore();
+            // Сразу фиксируем восстановленный список на диске.
+            self.save_state_if_changed();
+            if !self.tracks.is_empty() {
+                self.status = format!(
+                    "{} {}",
+                    tr("Tracks loaded:", "Загружено треков:"),
+                    self.tracks.len()
+                );
+            }
+        }
+    }
+
+    /// Подводит итог восстановлению: пути прошлой сессии, которые так и не
+    /// стали треками, запоминаем как недоступные и возвращаем при сохранении.
+    fn finalize_restore(&mut self) {
+        if self.saved_playlist_paths.is_empty() {
+            return;
+        }
+
+        let restored: HashSet<&Path> = self
+            .tracks
+            .iter()
+            .map(|track| track.path.as_path())
+            .collect();
+        let missing: Vec<PathBuf> = self
+            .saved_playlist_paths
+            .iter()
+            .filter(|path| !restored.contains(path.as_path()))
+            .cloned()
+            .collect();
+
+        self.missing_playlist_paths.extend(missing);
+        self.saved_playlist_paths.clear();
+    }
+}
