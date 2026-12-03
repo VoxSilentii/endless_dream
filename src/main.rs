@@ -57,6 +57,9 @@ pub(crate) enum TrayRequest {
         width: f64,
         height: f64,
     },
+    /// Скрыть компактную панель. Нужен при правом клике: панель всегда
+    /// поверх окон, поэтому перед показом нативного меню её надо убрать.
+    HidePanel,
 }
 
 pub(crate) type TrayRequests = Arc<Mutex<Vec<TrayRequest>>>;
@@ -708,6 +711,21 @@ fn main() -> eframe::Result<()> {
                     state.suppress_until = Some(Instant::now() + double_click_interval());
                 }
                 enqueue_tray_request(&tray_wake_requests, &tray_wake_ctx, TrayRequest::Show);
+            }
+            // ПКМ открывает нативное контекстное меню трея. Панель всегда
+            // поверх окон, поэтому прячем её окно синхронно ещё до того, как
+            // tray-icon вызовет TrackPopupMenu, — иначе меню окажется под
+            // панелью и будет виден только его край.
+            TrayIconEvent::Click {
+                button: MouseButton::Right,
+                button_state: MouseButtonState::Down,
+                ..
+            } => {
+                crate::ui::hide_tray_panel_window_now();
+                if let Some(mut state) = lock_or_log!(tray_click_state, "клики трея") {
+                    state.last_click = None;
+                }
+                enqueue_tray_request(&tray_wake_requests, &tray_wake_ctx, TrayRequest::HidePanel);
             }
             _ => {}
         }

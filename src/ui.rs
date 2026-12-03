@@ -27,7 +27,7 @@ mod transport;
 mod tray_panel;
 mod widgets;
 
-pub(crate) use tray_panel::{TrayPanel, TrayPanelState};
+pub(crate) use tray_panel::{TrayPanel, TrayPanelState, hide_tray_panel_window_now};
 
 // ---------- Лестница масштаба интерфейса ----------
 /// Минимальный масштаб интерфейса.
@@ -586,6 +586,7 @@ impl eframe::App for MusicPlayerApp {
             .map(|mut queue| std::mem::take(&mut *queue))
             .unwrap_or_default();
         let mut want_show = false;
+        let mut want_hide_panel = false;
         let mut want_quit = false;
         let mut want_play_pause = false;
         let mut want_next = false;
@@ -611,7 +612,12 @@ impl eframe::App for MusicPlayerApp {
                     width,
                     height,
                 } => self.open_tray_panel(&ctx, x, y, width, height),
+                TrayRequest::HidePanel => want_hide_panel = true,
             }
+        }
+        // ПКМ по иконке: панель нужно убрать, чтобы не перекрывать меню трея.
+        if want_hide_panel {
+            self.close_tray_panel();
         }
         // Двойной клик разворачивает окно и не должен оставлять панель висеть.
         if want_show {

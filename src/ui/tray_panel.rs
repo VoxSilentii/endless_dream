@@ -75,6 +75,37 @@ const PANEL_GAP: f32 = 4.0;
 
 type Rgb = (u8, u8, u8);
 
+/// HWND окна панели. Нужен, чтобы синхронно спрятать панель по ПКМ ещё до
+/// того, как tray-icon покажет нативное меню: панель всегда поверх окон и
+/// иначе перекрыла бы меню.
+#[cfg(target_os = "windows")]
+static PANEL_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Прячет окно панели прямо сейчас, не дожидаясь следующего кадра egui.
+///
+/// Right-click по иконке трея открывает нативное меню в том же обработчике,
+/// раньше чем UI-поток успеет обработать запрос. Поэтому панель убираем
+/// синхронно на уровне Win32; состояние панели затем закроет `HidePanel`.
+#[cfg(target_os = "windows")]
+pub(crate) fn hide_tray_panel_window_now() {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SW_HIDE, ShowWindow};
+
+    let raw = PANEL_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = raw as windows_sys::Win32::Foundation::HWND;
+    unsafe {
+        if IsWindow(hwnd) != 0 {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn hide_tray_panel_window_now() {}
+
 // Точная холодная палитра понравившегося варианта: Midnight Indigo + Lavender.
 const BG_TOP: Rgb = (12, 14, 33);
 const BG_MID: Rgb = (10, 12, 29);
@@ -240,7 +271,14 @@ impl MusicPlayerApp {
         } else {
             tr("Play", "Играть")
         };
-        let tooltip = self.current_track_label();
+        // Пока панель открыта, подсказка иконки не нужна: она всплывает над
+        // иконкой трея — там же, где панель, — и перекрывает её верх. На время
+        // показа панели очищаем текст, после закрытия возвращаем название.
+        let tooltip = if self.tray_panel_open() {
+            String::new()
+        } else {
+            self.current_track_label()
+        };
         let (title, artist) = self.current_track_parts();
 
         if let Some(mut state) = lock_or_log!(self.tray_panel, "состояние панели трея")
@@ -711,6 +749,8 @@ fn shape_panel_window(ctx: &egui::Context) -> bool {
     if finder.found.is_null() {
         return false;
     }
+    // Запоминаем окно: по ПКМ его нужно спрятать синхронно, до показа меню.
+    PANEL_HWND.store(finder.found as isize, std::sync::atomic::Ordering::Relaxed);
 
     // На части конфигураций eframe всё равно создаёт окно со стандартной
     // рамкой. Снимаем заголовок и кнопки напрямую через Win32, чтобы панель
