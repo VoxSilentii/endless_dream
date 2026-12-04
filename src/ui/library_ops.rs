@@ -8,11 +8,93 @@
 use super::MusicPlayerApp;
 use crate::audio::AudioCommand;
 use crate::i18n::tr;
-use crate::library::{self as library, SUPPORTED_AUDIO_EXT, scan_directory};
+use crate::library::{self as library, SUPPORTED_AUDIO_EXT, Track, scan_directory};
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
+
+/// Считает пути одним и тем же файлом с учётом правил ОС.
+///
+/// Быстрый путь — точное совпадение. Если имена файлов различаются, пути
+/// заведомо разные, и канонизация (дорогая) не выполняется. Для одинаковых
+/// имён (в Windows — без учёта регистра) сравниваются нормализованные
+/// абсолютные пути.
+fn same_file_path(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+
+    let (Some(left_name), Some(right_name)) = (left.file_name(), right.file_name()) else {
+        return false;
+    };
+    if !file_name_eq(left_name, right_name) {
+        return false;
+    }
+
+    path_identity(left) == path_identity(right)
+}
+
+#[cfg(target_os = "windows")]
+fn file_name_eq(left: &OsStr, right: &OsStr) -> bool {
+    left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn file_name_eq(left: &OsStr, right: &OsStr) -> bool {
+    left == right
+}
+
+/// Нормализованный абсолютный путь для сравнения.
+fn path_identity(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    normalize_path_text(&resolved.to_string_lossy())
+}
+
+fn normalize_path_text(text: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        // canonicalize добавляет verbatim-префикс, а пути из плейлиста могут
+        // быть записаны без него. Приводим оба варианта к одному виду.
+        let mut normalized = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            text.to_string()
+        };
+        normalized = normalized.replace('/', r"\");
+        while normalized.len() > 3 && normalized.ends_with('\\') {
+            normalized.pop();
+        }
+        // Windows сравнивает имена без учёта регистра.
+        normalized.to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut normalized = text.to_string();
+        while normalized.len() > 1 && normalized.ends_with('/') {
+            normalized.pop();
+        }
+        normalized
+    }
+}
+
+/// Совпадение настоящих метаданных. Placeholder'ы имеют нулевую длительность,
+/// поэтому по ним нельзя схлопывать разные файлы с одинаковым именем.
+fn same_known_metadata(existing: &Track, candidate: &Track) -> bool {
+    !existing.duration.is_zero()
+        && !candidate.duration.is_zero()
+        && existing.duration == candidate.duration
+        && existing.title == candidate.title
+        && existing.artist == candidate.artist
+        && existing.album == candidate.album
+}
+
+fn is_duplicate_track(existing: &Track, candidate: &Track) -> bool {
+    same_file_path(&existing.path, &candidate.path) || same_known_metadata(existing, candidate)
+}
 
 impl MusicPlayerApp {
     /// Удаляет трек из плейлиста и корректирует индексы текущего/выбранного трека.
@@ -137,16 +219,11 @@ impl MusicPlayerApp {
 
             match library::read_track(&path) {
                 Ok(track) => {
-                    // Дубликат — либо тот же файл (путь совпадает), либо
-                    // другой файл с теми же тегами (название/исполнитель/
-                    // альбом/длительность). Такие треки пропускаем.
-                    if self.tracks.iter().any(|t| {
-                        t.path == track.path
-                            || (t.title == track.title
-                                && t.artist == track.artist
-                                && t.album == track.album
-                                && t.duration == track.duration)
-                    }) {
+                    // Дубликат — тот же файл (с учётом регистра/нормализации
+                    // пути) либо другой файл с теми же настоящими тегами.
+                    // Placeholder'ы с нулевой длительностью по метаданным не
+                    // сравниваем: у них общие «Unknown»-поля.
+                    if self.tracks.iter().any(|t| is_duplicate_track(t, &track)) {
                         continue;
                     }
 
@@ -323,5 +400,114 @@ impl MusicPlayerApp {
 
         self.missing_playlist_paths.extend(missing);
         self.saved_playlist_paths.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_duplicate_track, same_file_path};
+    use crate::library::Track;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("endless_dream_dedup_{name}_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn write_file(path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(path, b"test").expect("создать тестовый файл");
+    }
+
+    fn track(path: PathBuf, title: &str, duration_secs: u64) -> Track {
+        Track {
+            path,
+            title: title.to_string(),
+            artist: "Unknown Artist".to_string(),
+            album: "Unknown Album".to_string(),
+            duration: Duration::from_secs(duration_secs),
+            replay_gain: 1.0,
+        }
+    }
+
+    #[test]
+    fn placeholders_with_same_metadata_and_name_are_not_duplicates() {
+        let dir = temp_dir("placeholders");
+        let first_path = dir.join("a").join("Track01.flac");
+        let second_path = dir.join("b").join("Track01.flac");
+        write_file(&first_path);
+        write_file(&second_path);
+
+        let first = track(first_path.clone(), "Track01", 0);
+        let second = track(second_path.clone(), "Track01", 0);
+
+        assert!(!is_duplicate_track(&first, &second));
+        // Тот же файл, даже placeholder, дубликатом считается.
+        assert!(is_duplicate_track(&first, &track(first_path, "Track01", 0)));
+    }
+
+    #[test]
+    fn same_real_file_with_dot_component_is_duplicate() {
+        let dir = temp_dir("dot");
+        let path = dir.join("Track.wav");
+        write_file(&path);
+        let dotted = dir.join(".").join("Track.wav");
+
+        assert!(same_file_path(&path, &dotted));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn same_real_file_with_case_variant_is_duplicate() {
+        let dir = temp_dir("case");
+        let path = dir.join("CaseTrack.wav");
+        write_file(&path);
+        let lower = dir.join("casetrack.wav");
+
+        assert!(same_file_path(&path, &lower));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn same_real_file_with_forward_slashes_is_duplicate() {
+        let dir = temp_dir("slashes");
+        let path = dir.join("SlashTrack.wav");
+        write_file(&path);
+        let forward = PathBuf::from(path.to_string_lossy().replace('\\', "/"));
+
+        assert!(same_file_path(&path, &forward));
+    }
+
+    #[test]
+    fn real_tracks_with_same_metadata_stay_deduplicated() {
+        let dir = temp_dir("metadata");
+        let first_path = dir.join("first.wav");
+        let second_path = dir.join("second.wav");
+        write_file(&first_path);
+        write_file(&second_path);
+
+        let first = track(first_path, "Song", 180);
+        let second = track(second_path, "Song", 180);
+        assert!(is_duplicate_track(&first, &second));
+    }
+
+    #[test]
+    fn real_tracks_with_different_duration_are_not_duplicates() {
+        let dir = temp_dir("duration");
+        let first_path = dir.join("first.wav");
+        let second_path = dir.join("second.wav");
+        write_file(&first_path);
+        write_file(&second_path);
+
+        assert!(!is_duplicate_track(
+            &track(first_path, "Song", 180),
+            &track(second_path, "Song", 181)
+        ));
     }
 }
