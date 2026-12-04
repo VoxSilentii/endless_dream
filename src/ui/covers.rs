@@ -129,9 +129,10 @@ fn load_cover(path: &Path) -> Option<CoverImage> {
     }
 
     let decoded = image::load_from_memory(&bytes).ok()?;
-    let rgba = decoded.to_rgba8();
+    // Сжатые байты больше не нужны: освобождаем до тяжёлого resize.
+    drop(bytes);
     let tiny = image::imageops::resize(
-        &rgba,
+        &decoded,
         COVER_SIDE,
         COVER_SIDE,
         image::imageops::FilterType::Nearest,
@@ -140,4 +141,122 @@ fn load_cover(path: &Path) -> Option<CoverImage> {
         size: [tiny.width() as usize, tiny.height() as usize],
         rgba: tiny.into_raw(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::COVER_SIDE;
+    use image::{DynamicImage, ImageBuffer, ImageFormat, Luma, LumaA, Rgb, Rgba};
+    use std::io::Cursor;
+
+    fn encode(image: &DynamicImage, format: ImageFormat) -> Vec<u8> {
+        let mut encoded = Cursor::new(Vec::new());
+        image
+            .write_to(&mut encoded, format)
+            .expect("encode test image");
+        encoded.into_inner()
+    }
+
+    fn old_path(bytes: &[u8]) -> Vec<u8> {
+        let decoded = image::load_from_memory(bytes).expect("decode test image");
+        let rgba = decoded.to_rgba8();
+        image::imageops::resize(
+            &rgba,
+            COVER_SIDE,
+            COVER_SIDE,
+            image::imageops::FilterType::Nearest,
+        )
+        .into_raw()
+    }
+
+    fn new_path(bytes: &[u8]) -> Vec<u8> {
+        let decoded = image::load_from_memory(bytes).expect("decode test image");
+        image::imageops::resize(
+            &decoded,
+            COVER_SIDE,
+            COVER_SIDE,
+            image::imageops::FilterType::Nearest,
+        )
+        .into_raw()
+    }
+
+    fn assert_same(name: &str, bytes: &[u8]) {
+        assert_eq!(
+            old_path(bytes),
+            new_path(bytes),
+            "resize output differs for {name}"
+        );
+    }
+
+    #[test]
+    fn resize_on_dynamic_image_matches_rgba_path() {
+        let width = 96;
+        let height = 67;
+
+        let rgb8 = DynamicImage::ImageRgb8(ImageBuffer::from_fn(width, height, |x, y| {
+            Rgb([(x * 37) as u8, (y * 53) as u8, ((x + y) * 29) as u8])
+        }));
+        assert_same("RGB8 JPEG", &encode(&rgb8, ImageFormat::Jpeg));
+
+        let rgba8 = DynamicImage::ImageRgba8(ImageBuffer::from_fn(width, height, |x, y| {
+            Rgba([
+                (x * 41) as u8,
+                (y * 59) as u8,
+                ((x + y) * 31) as u8,
+                if (x + y) % 3 == 0 { 128 } else { 255 },
+            ])
+        }));
+        assert_same("RGBA8 PNG", &encode(&rgba8, ImageFormat::Png));
+
+        let luma8 = DynamicImage::ImageLuma8(ImageBuffer::from_fn(width, height, |x, y| {
+            Luma([((x * 13 + y * 7) % 256) as u8])
+        }));
+        assert_same("Luma8 PNG", &encode(&luma8, ImageFormat::Png));
+
+        let luma_a8 = DynamicImage::ImageLumaA8(ImageBuffer::from_fn(width, height, |x, y| {
+            LumaA([
+                ((x * 17 + y * 11) % 256) as u8,
+                if (x + y) % 2 == 0 { 96 } else { 255 },
+            ])
+        }));
+        assert_same("LumaA8 PNG", &encode(&luma_a8, ImageFormat::Png));
+
+        let rgb16 = DynamicImage::ImageRgb16(ImageBuffer::from_fn(width, height, |x, y| {
+            Rgb([
+                ((x * 1000) % 65536) as u16,
+                ((y * 1500) % 65536) as u16,
+                (((x + y) * 700) % 65536) as u16,
+            ])
+        }));
+        assert_same("RGB16 PNG", &encode(&rgb16, ImageFormat::Png));
+
+        let rgba16 = DynamicImage::ImageRgba16(ImageBuffer::from_fn(width, height, |x, y| {
+            Rgba([
+                ((x * 900) % 65536) as u16,
+                ((y * 1300) % 65536) as u16,
+                (((x + y) * 600) % 65536) as u16,
+                if (x + y) % 4 == 0 { 32768 } else { 65535 },
+            ])
+        }));
+        assert_same("RGBA16 PNG", &encode(&rgba16, ImageFormat::Png));
+
+        let rgb32f = DynamicImage::ImageRgb32F(ImageBuffer::from_fn(width, height, |x, y| {
+            Rgb([
+                x as f32 / width as f32,
+                y as f32 / height as f32,
+                (x + y) as f32 / (width + height) as f32,
+            ])
+        }));
+        assert_same("RGB32F OpenEXR", &encode(&rgb32f, ImageFormat::OpenExr));
+
+        let rgba32f = DynamicImage::ImageRgba32F(ImageBuffer::from_fn(width, height, |x, y| {
+            Rgba([
+                x as f32 / width as f32,
+                y as f32 / height as f32,
+                (x + y) as f32 / (width + height) as f32,
+                if (x + y) % 3 == 0 { 0.5 } else { 1.0 },
+            ])
+        }));
+        assert_same("RGBA32F OpenEXR", &encode(&rgba32f, ImageFormat::OpenExr));
+    }
 }
