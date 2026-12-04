@@ -166,9 +166,10 @@ pub struct MusicPlayerApp {
     /// состояние (он опрашивается раз в ~100мс).
     last_track_switch: Instant,
 
-    /// Сколько треков подряд завершились ошибкой. Нужно, чтобы плейлист из
-    /// битых файлов не крутился бесконечно в RepeatAll.
-    error_streak: u32,
+    /// Сколько треков подряд завершились ошибкой. Счётчик сбрасывается
+    /// только подтверждённым воспроизведением или ручным действием, чтобы
+    /// плейлист из битых файлов не крутился бесконечно в RepeatAll.
+    error_streak: playback::ErrorStreak,
 
     /// Ленивая GPU-кэш-таблица миниатюр для видимых строк плейлиста.
     /// В HashMap также храним None, чтобы не перечитывать файл без обложки.
@@ -265,6 +266,66 @@ pub struct MusicPlayerApp {
     /// ID пунктов меню трея. Нужны обработчику меню в main.rs; заполняются
     /// при создании трея (при старте или на лету при включении галочки).
     menu_item_ids: Arc<Mutex<Option<TrayMenuIds>>>,
+}
+
+/// Разобранная пачка запросов трея.
+///
+/// Отдельный тип позволяет проверить порядок/приоритет команд без окна:
+/// `logic()` собирает пачку и применяет её к приложению.
+#[derive(Debug, Default, PartialEq)]
+struct TrayRequestBatch {
+    show: bool,
+    quit: bool,
+    play_pause: bool,
+    next: bool,
+    prev: bool,
+    hide_panel: bool,
+    show_panel: Option<(f64, f64, f64, f64)>,
+    volume: Option<f32>,
+}
+
+impl TrayRequestBatch {
+    fn collect(requests: impl IntoIterator<Item = TrayRequest>) -> Self {
+        let mut batch = Self::default();
+        for request in requests {
+            match request {
+                TrayRequest::Show => batch.show = true,
+                TrayRequest::Quit => batch.quit = true,
+                TrayRequest::PlayPause => batch.play_pause = true,
+                TrayRequest::Next => batch.next = true,
+                TrayRequest::Prev => batch.prev = true,
+                TrayRequest::SetVolume(volume) => batch.volume = Some(volume),
+                TrayRequest::ShowPanel {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => batch.show_panel = Some((x, y, width, height)),
+                TrayRequest::HidePanel => batch.hide_panel = true,
+            }
+        }
+        batch
+    }
+
+    fn saw_show_panel(&self) -> bool {
+        self.show_panel.is_some()
+    }
+}
+
+/// Нужно ли синхронизировать трей из `logic`, а не из `ui`.
+///
+/// Для видимого окна это делает `ui` (как раньше), а при minimized/occluded
+/// eframe вызывает только `logic` — тогда синхронизация обязательна здесь.
+fn logic_syncs_tray_status(visible: Option<bool>) -> bool {
+    !visible.unwrap_or(true)
+}
+
+/// Забирает все накопленные запросы трея. Повторный вызов вернёт пустой
+/// список: очередь очищается атомарно под мьютексом.
+fn take_tray_requests(requests: &TrayRequests) -> Vec<TrayRequest> {
+    lock_or_log!(requests, "запросы трея")
+        .map(|mut queue| std::mem::take(&mut *queue))
+        .unwrap_or_default()
 }
 
 impl MusicPlayerApp {
@@ -373,7 +434,7 @@ impl MusicPlayerApp {
             last_track_switch: Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now),
-            error_streak: 0,
+            error_streak: playback::ErrorStreak::default(),
 
             cover_textures: HashMap::new(),
             cover_loader: covers::CoverLoader::new(),
@@ -526,9 +587,101 @@ impl MusicPlayerApp {
                 .clone(),
         )
     }
+
+    /// Обрабатывает очередь трея. Вызывается из `App::logic`, поэтому
+    /// работает и при скрытом, и при минимизированном главном окне, когда
+    /// eframe вообще не вызывает `App::ui`.
+    fn handle_tray_requests(&mut self, ctx: &egui::Context) {
+        if let Some(mut wake_ctx) = lock_or_log!(self.wake_ctx, "wake_ctx") {
+            *wake_ctx = Some(ctx.clone());
+        }
+
+        let batch = TrayRequestBatch::collect(take_tray_requests(&self.tray_requests));
+
+        if let Some(volume) = batch.volume {
+            // Звук уже применён напрямую из панели трея. Здесь синхронизируем
+            // громкость главного окна для слайдера и сохранения.
+            self.volume = volume.clamp(0.0, 1.0);
+        }
+
+        // ПКМ по иконке: панель нужно убрать, чтобы не перекрывать меню трея.
+        // ShowPanel открывает её до применения HidePanel, как и раньше.
+        if let Some((x, y, width, height)) = batch.show_panel {
+            self.open_tray_panel(ctx, x, y, width, height);
+        }
+        if batch.hide_panel {
+            self.close_tray_panel();
+        }
+        // Двойной клик разворачивает окно и не должен оставлять панель висеть.
+        if batch.show {
+            self.close_tray_panel();
+            // Явный Show (пункт меню, настоящий DoubleClick, второй
+            // экземпляр) обязан показать и активировать главное окно, даже
+            // если оно скрыто в трей. `ViewportInfo::visible()` здесь
+            // использовать нельзя: в egui это не реальная видимость HWND, а
+            // производная от minimized/occluded — у скрытого окна она даёт
+            // `true`, из-за чего Visible(true) пропускался и Show «не работал».
+            let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+            if minimized {
+                // Focus на свёрнутом окне winit игнорирует, поэтому сначала
+                // восстанавливаем его (SW_RESTORE).
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
+        if batch.quit {
+            self.quitting = true;
+            self.save_state_now();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        // Команды воспроизведения выполняем теми же методами, что и кнопки
+        // окна. Пачку разбираем один раз; повторной обработки в `ui` нет.
+        // Quit обработан выше и не может быть отменён этими командами.
+        if batch.play_pause || batch.prev || batch.next {
+            let audio_state = self.audio.get_state();
+            if batch.play_pause {
+                self.play_pause(&audio_state);
+            }
+            if batch.prev {
+                self.error_streak.on_manual_start();
+                self.prev_track();
+            }
+            if batch.next {
+                self.error_streak.on_manual_start();
+                self.next_track();
+            }
+        }
+    }
 }
 
 impl eframe::App for MusicPlayerApp {
+    /// Вызывается eframe перед каждым `ui`, а также когда окно скрыто или
+    /// минимизировано, но запрошен repaint. Именно здесь обрабатываются
+    /// команды трея: `ui` для минимизированного окна eframe не вызывает.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_tray_requests(ctx);
+
+        // Панель — отдельный viewport. Её регистрация и проверка foreground
+        // тоже не должны зависеть от видимости главного окна.
+        if self.tray_panel_open() && self.tray_panel_should_close_on_foreground() {
+            self.close_tray_panel();
+        }
+
+        // При minimized/occluded eframe не вызывает `ui`, поэтому статус
+        // панели и иконки обновляем здесь. Для видимого окна это по-прежнему
+        // делает `ui`, иначе было бы двойное обновление за один цикл.
+        let visible = ctx.input(|i| i.viewport().visible());
+        if logic_syncs_tray_status(visible) {
+            let audio_state = self.audio.get_state();
+            self.sync_tray_status(ctx, &audio_state);
+        }
+
+        self.render_tray_panel(ctx);
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // Панель трея прозрачная и рисует только карточки. Главное окно
         // закрашивает весь кадр своим фоном, поэтому альфа ему не мешает.
@@ -578,49 +731,10 @@ impl eframe::App for MusicPlayerApp {
             self.base_style_captured = true;
         }
 
-        if let Some(mut wake_ctx) = lock_or_log!(self.wake_ctx, "wake_ctx") {
-            *wake_ctx = Some(ctx.clone());
-        }
-
-        let tray_requests = lock_or_log!(self.tray_requests, "запросы трея")
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default();
-        let mut want_show = false;
-        let mut want_hide_panel = false;
-        let mut want_quit = false;
-        let mut want_play_pause = false;
-        let mut want_next = false;
-        let mut want_prev = false;
-        for request in tray_requests {
-            match request {
-                TrayRequest::Show => want_show = true,
-                TrayRequest::Quit => want_quit = true,
-                TrayRequest::PlayPause => want_play_pause = true,
-                TrayRequest::Next => want_next = true,
-                TrayRequest::Prev => want_prev = true,
-                TrayRequest::SetVolume(volume) => {
-                    // Звук уже применён напрямую из панели трея (там же, где
-                    // двигается ползунок). Здесь только синхронизируем
-                    // громкость главного окна для слайдера и сохранения,
-                    // чтобы после отпускания не проигрывать очередь старых
-                    // значений в аудиопоток.
-                    self.volume = volume.clamp(0.0, 1.0);
-                }
-                TrayRequest::ShowPanel {
-                    x,
-                    y,
-                    width,
-                    height,
-                } => self.open_tray_panel(&ctx, x, y, width, height),
-                TrayRequest::HidePanel => want_hide_panel = true,
-            }
-        }
-        // ПКМ по иконке: панель нужно убрать, чтобы не перекрывать меню трея.
-        if want_hide_panel {
-            self.close_tray_panel();
-        }
-        // Двойной клик разворачивает окно и не должен оставлять панель висеть.
-        if want_show {
+        // Клик по главному окну при открытой панели закрывает её, даже если
+        // foreground не менялся (панель могла не получить активацию). Клик по
+        // самой панели сюда не попадает: у неё отдельный viewport.
+        if self.tray_panel_open() && ctx.input(|i| i.pointer.any_pressed()) {
             self.close_tray_panel();
         }
 
@@ -651,17 +765,6 @@ impl eframe::App for MusicPlayerApp {
         if self.pending_hide_to_tray {
             self.pending_hide_to_tray = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
-
-        if want_show {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        }
-
-        if want_quit {
-            self.quitting = true;
-            self.save_state_now();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         self.render_settings_window(&ctx);
@@ -709,22 +812,12 @@ impl eframe::App for MusicPlayerApp {
 
         let audio_state = self.audio.get_state();
 
-        // Команды из трея выполняем на UI-потоке теми же методами, что и
-        // кнопки окна: системный обработчик только положил запрос в очередь.
-        if want_play_pause {
-            self.play_pause(&audio_state);
-        }
-        if want_prev {
-            self.error_streak = 0;
-            self.prev_track();
-        }
-        if want_next {
-            self.error_streak = 0;
-            self.next_track();
-        }
-
+        // Пока показывается сообщение о лимите ошибок, сырой текст последней
+        // ошибки не должен его перезаписывать.
         if let Some(error) = &audio_state.error {
-            self.status = error.clone();
+            if !self.error_streak.limit_reached() {
+                self.status = error.clone();
+            }
         }
         self.check_track_finished(&audio_state);
 
@@ -755,7 +848,6 @@ impl eframe::App for MusicPlayerApp {
         self.render_sidebar(ui);
         self.render_control_panel(ui);
         self.render_track_table(ui);
-        self.render_tray_panel(&ctx);
 
         let (visible, minimized) = ctx.input(|i| {
             let vp = i.viewport();
@@ -883,5 +975,112 @@ mod ui_scale_tests {
             ui_scale_from_step(ui_scale_step_from_scale(f32::INFINITY)),
             1.0
         );
+    }
+}
+
+#[cfg(test)]
+mod tray_request_tests {
+    use super::{TrayRequestBatch, logic_syncs_tray_status, take_tray_requests};
+    use crate::{TrayRequest, TrayRequests};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn tray_status_is_synced_by_logic_only_when_ui_is_hidden() {
+        assert!(!logic_syncs_tray_status(Some(true)));
+        assert!(logic_syncs_tray_status(Some(false)));
+        assert!(!logic_syncs_tray_status(None));
+    }
+
+    #[test]
+    fn quit_is_not_cancelled_by_other_commands() {
+        let batch = TrayRequestBatch::collect([
+            TrayRequest::ShowPanel {
+                x: 1.0,
+                y: 2.0,
+                width: 3.0,
+                height: 4.0,
+            },
+            TrayRequest::Show,
+            TrayRequest::HidePanel,
+            TrayRequest::PlayPause,
+            TrayRequest::Prev,
+            TrayRequest::Next,
+            TrayRequest::Quit,
+        ]);
+
+        assert!(batch.quit);
+        assert!(batch.show);
+        assert!(batch.hide_panel);
+        assert!(batch.play_pause);
+        assert!(batch.prev);
+        assert!(batch.next);
+        assert_eq!(batch.show_panel, Some((1.0, 2.0, 3.0, 4.0)));
+    }
+
+    #[test]
+    fn multiple_commands_in_one_batch_are_kept() {
+        let batch = TrayRequestBatch::collect([
+            TrayRequest::SetVolume(0.25),
+            TrayRequest::PlayPause,
+            TrayRequest::SetVolume(0.75),
+            TrayRequest::Next,
+        ]);
+
+        // Последняя громкость — как при последовательном применении.
+        assert_eq!(batch.volume, Some(0.75));
+        assert!(batch.play_pause);
+        assert!(batch.next);
+        assert!(!batch.quit);
+        assert!(!batch.prev);
+    }
+
+    #[test]
+    fn last_show_panel_geometry_wins() {
+        let batch = TrayRequestBatch::collect([
+            TrayRequest::ShowPanel {
+                x: 1.0,
+                y: 2.0,
+                width: 3.0,
+                height: 4.0,
+            },
+            TrayRequest::ShowPanel {
+                x: 5.0,
+                y: 6.0,
+                width: 7.0,
+                height: 8.0,
+            },
+        ]);
+
+        assert_eq!(batch.show_panel, Some((5.0, 6.0, 7.0, 8.0)));
+        assert!(batch.saw_show_panel());
+    }
+
+    #[test]
+    fn queue_is_drained_exactly_once() {
+        let queue: TrayRequests = Arc::new(Mutex::new(vec![
+            TrayRequest::Quit,
+            TrayRequest::Next,
+            TrayRequest::SetVolume(0.5),
+        ]));
+
+        let first = take_tray_requests(&queue);
+        let second = take_tray_requests(&queue);
+
+        assert_eq!(first.len(), 3);
+        assert!(
+            second.is_empty(),
+            "повторный забор не должен видеть запросы"
+        );
+
+        let batch = TrayRequestBatch::collect(first);
+        assert!(batch.quit);
+        assert!(batch.next);
+        assert_eq!(batch.volume, Some(0.5));
+    }
+
+    #[test]
+    fn empty_queue_gives_empty_batch() {
+        let batch = TrayRequestBatch::collect(Vec::<TrayRequest>::new());
+        assert_eq!(batch, TrayRequestBatch::default());
     }
 }

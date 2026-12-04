@@ -453,7 +453,7 @@ impl MusicPlayerApp {
         }
         if let Some(index) = double_clicked_index {
             // Ручной запуск начинает серию ошибок заново.
-            self.error_streak = 0;
+            self.error_streak.on_manual_start();
             self.play_track(index);
         }
     }

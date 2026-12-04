@@ -307,6 +307,11 @@ impl MusicPlayerApp {
                         self.cover_textures.clear();
                         self.selected_track = None;
                         self.current_track = None;
+                        // Новая библиотека начинается с чистого счётчика
+                        // ошибок — как при смене плейлиста в
+                        // stop_and_clear_loaded(). Старый статус лимита не
+                        // должен переходить в новый список.
+                        self.error_streak.reset();
                         // Новый плейлист заменил старый целиком: недоступные
                         // пути прошлой сессии больше не нужны.
                         self.missing_playlist_paths.clear();

@@ -251,7 +251,7 @@ impl MusicPlayerApp {
                 center.add_space(((rect.width() - group_width) * 0.5).max(0.0));
 
                 if skip_button(center, false, small) {
-                    self.error_streak = 0;
+                    self.error_streak.on_manual_start();
                     self.prev_track();
                 }
                 center.add_space(gap);
@@ -259,7 +259,7 @@ impl MusicPlayerApp {
                 if play_pause_button(center, is_playing, big) {
                     // Ручное действие пользователя — начинаем счёт
                     // ошибок заново (внутри play_pause).
-                    self.error_streak = 0;
+                    self.error_streak.on_manual_start();
                     let audio_state = self.audio.get_state();
                     self.play_pause(&audio_state);
                 }
@@ -268,7 +268,7 @@ impl MusicPlayerApp {
                 if skip_button(center, true, small) {
                     // Ручное переключение сбрасывает серию ошибок;
                     // авто-переключение (advance_after_finish) — нет.
-                    self.error_streak = 0;
+                    self.error_streak.on_manual_start();
                     self.next_track();
                 }
                 center.add_space(gap);

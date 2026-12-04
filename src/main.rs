@@ -789,11 +789,28 @@ fn main() -> eframe::Result<()> {
                 button: MouseButton::Left,
                 ..
             } => {
-                if let Some(mut state) = lock_or_log!(tray_click_state, "клики трея") {
+                let valid = {
+                    let Some(mut state) = lock_or_log!(tray_click_state, "клики трея")
+                    else {
+                        return;
+                    };
+                    let now = Instant::now();
+                    let interval = double_click_interval();
+                    // Настоящий двойной клик принимаем только после
+                    // зафиксированного первого клика (или его подавленного
+                    // «хвоста»). Одиночный DoubleClick без первого клика
+                    // игнорируем, чтобы не показывать главное окно случайно.
+                    let valid = state
+                        .last_click
+                        .is_some_and(|last| now.saturating_duration_since(last) <= interval)
+                        || state.suppress_until.is_some_and(|until| now < until);
                     state.last_click = None;
-                    state.suppress_until = Some(Instant::now() + double_click_interval());
+                    state.suppress_until = Some(now + interval);
+                    valid
+                };
+                if valid {
+                    enqueue_tray_request(&tray_wake_requests, &tray_wake_ctx, TrayRequest::Show);
                 }
-                enqueue_tray_request(&tray_wake_requests, &tray_wake_ctx, TrayRequest::Show);
             }
             // ПКМ открывает нативное контекстное меню трея. Панель всегда
             // поверх окон, поэтому прячем её окно синхронно ещё до того, как

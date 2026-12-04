@@ -38,11 +38,11 @@ impl MusicPlayerApp {
         // Ctrl+←/→: предыдущий/следующий трек. Повтор разрешён: удержание
         // стрелки удобно листает треки.
         if consume_key(ctx, egui::Modifiers::COMMAND, egui::Key::ArrowLeft, true) {
-            self.error_streak = 0;
+            self.error_streak.on_manual_start();
             self.prev_track();
         }
         if consume_key(ctx, egui::Modifiers::COMMAND, egui::Key::ArrowRight, true) {
-            self.error_streak = 0;
+            self.error_streak.on_manual_start();
             self.next_track();
         }
 

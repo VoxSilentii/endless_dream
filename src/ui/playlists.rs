@@ -47,7 +47,7 @@ impl MusicPlayerApp {
         self.selected_track = None;
         self.seek_value = 0.0;
         self.seek_dragging = false;
-        self.error_streak = 0;
+        self.error_streak.reset();
         self.tracks.clear();
         self.missing_playlist_paths.clear();
         self.saved_playlist_paths.clear();

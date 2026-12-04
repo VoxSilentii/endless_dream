@@ -81,6 +81,20 @@ type Rgb = (u8, u8, u8);
 #[cfg(target_os = "windows")]
 static PANEL_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+/// HWND текущего foreground-окна. Нужен, чтобы отличить «панель открыли, но
+/// активировать не смогли» от реального перехода пользователя в другое окно.
+#[cfg(target_os = "windows")]
+fn foreground_hwnd() -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    unsafe { GetForegroundWindow() as isize }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn foreground_hwnd() -> isize {
+    0
+}
+
 /// Прячет окно панели прямо сейчас, не дожидаясь следующего кадра egui.
 ///
 /// Right-click по иконке трея открывает нативное меню в том же обработчике,
@@ -159,6 +173,20 @@ pub(crate) struct TrayPanelState {
     /// Панель уже получала фокус. Нужен, чтобы не закрыть её в первом кадре,
     /// когда окно ещё не успело забрать фокус.
     pub focused: bool,
+    /// Панель хотя бы раз реально получала фокус. В отличие от `focused`,
+    /// не сбрасывается между кадрами: именно по нему отличаем «фокус ещё не
+    /// приходил» от «фокус был и потерян».
+    saw_focus: bool,
+    /// HWND окна, активного до открытия панели. Если панель не получила
+    /// фокус, foreground, оставшийся этим же окном, не считается уходом.
+    open_foreground: isize,
+    /// Сколько подряд проверок foreground показали «чужое» окно. Переход
+    /// подтверждается двумя проверками, чтобы не закрыть панель на
+    /// транзитном мерцании активации.
+    foreground_outside_streak: u8,
+    /// Счётчик времени после открытия: растёт на каждом тике проверки
+    /// foreground (около 200 мс). Первые тики не дают закрыть панель.
+    settle_frames: u8,
     /// Панель перетаскивали мышью: тогда при открытии позиция берётся из
     /// сохранения, а не пересчитывается по иконке трея.
     pub moved: bool,
@@ -203,6 +231,58 @@ impl MusicPlayerApp {
     /// Открыта ли панель сейчас (в том числе закрыта ли она своим callback'ом).
     pub(super) fn tray_panel_open(&self) -> bool {
         lock_or_log!(self.tray_panel, "состояние панели трея").is_some_and(|state| state.open)
+    }
+
+    /// Страховка на случай, когда панель не получила фокус: раз в тик
+    /// сравниваем foreground-окно с HWND панели. Вызывать только пока панель
+    /// открыта — закрытая панель Win32 не опрашивает.
+    pub(super) fn tray_panel_should_close_on_foreground(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            use std::sync::atomic::Ordering;
+            use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+            let Some(mut state) = lock_or_log!(self.tray_panel, "состояние панели трея")
+            else {
+                return false;
+            };
+            // Окно ещё создаётся: первые тики после открытия (около 200 мс
+            // каждый) не участвуют в проверке foreground.
+            if !state.open {
+                return false;
+            }
+            state.settle_frames = state.settle_frames.saturating_add(1);
+            if state.settle_frames < 2 {
+                return false;
+            }
+
+            let foreground = unsafe { GetForegroundWindow() } as isize;
+            if foreground == 0 {
+                return false;
+            }
+            let panel = PANEL_HWND.load(Ordering::Relaxed);
+            if panel != 0 && foreground == panel {
+                // Панель активна: фиксируем фокус и сбрасываем счётчик.
+                state.saw_focus = true;
+                state.foreground_outside_streak = 0;
+                return false;
+            }
+            // Панель не получила фокус, а foreground остался тем же окном,
+            // что было активно до открытия, — пользователь ещё никуда не ушёл.
+            if !state.saw_focus && state.open_foreground != 0 && foreground == state.open_foreground
+            {
+                state.foreground_outside_streak = 0;
+                return false;
+            }
+            // Переход подтверждаем двумя последовательными проверками (тик
+            // 200 мс), чтобы не закрыть панель на транзитном мерцании.
+            state.foreground_outside_streak = state.foreground_outside_streak.saturating_add(1);
+            state.foreground_outside_streak >= 2
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
     }
 
     /// Пересчитывает позицию панели из физического прямоугольника иконки.
@@ -251,6 +331,10 @@ impl MusicPlayerApp {
         {
             state.open = true;
             state.focused = false;
+            state.saw_focus = false;
+            state.open_foreground = foreground_hwnd();
+            state.foreground_outside_streak = 0;
+            state.settle_frames = 0;
             // Окно могло быть пересоздано — позицию нужно применить заново.
             state.positioned = false;
             // И контур окна тоже: при открытии egui создаёт новое окно.
@@ -412,13 +496,16 @@ fn draw_tray_panel(
             state.shaped = shape_panel_window(&ctx);
         }
 
+        // Первые тики после открытия пропускаются: панель ещё создаётся и
+        // может кратковременно отдать/потерять фокус.
         if focused == Some(true) {
             state.focused = true;
+            state.saw_focus = true;
         }
         // Панель закрывается по потере фокуса (клик вне её), Escape и
         // системному закрытию окна.
         let mut close = escape || close_requested;
-        if state.focused && focused == Some(false) {
+        if state.saw_focus && state.settle_frames >= 2 && focused == Some(false) {
             close = true;
         }
         if close {
