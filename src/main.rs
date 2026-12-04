@@ -210,17 +210,46 @@ impl Tray {
     }
 }
 
+/// Необязательный «прямой» будильник root, использующий EventLoopProxy.
+///
+/// `egui::Context::request_repaint_of(ROOT)` не гарантирует новый
+/// backend-колбэк, если repaint уже ожидает обработки. Этот канал отправляет
+/// eframe `UserEvent::RequestRepaint` напрямую через winit.
+type RootWake = Arc<dyn Fn(u64) + Send + Sync>;
+static ROOT_WAKE: std::sync::OnceLock<RootWake> = std::sync::OnceLock::new();
+
 /// Кладёт команду в очередь UI-потока и будит egui.
 pub(crate) fn enqueue_tray_request(
     requests: &TrayRequests,
     wake_ctx: &Arc<Mutex<Option<egui::Context>>>,
     request: TrayRequest,
 ) {
+    enqueue_tray_request_inner(
+        requests,
+        wake_ctx,
+        request,
+        ROOT_WAKE.get().map(|wake| wake.as_ref()),
+    );
+}
+
+fn enqueue_tray_request_inner(
+    requests: &TrayRequests,
+    wake_ctx: &Arc<Mutex<Option<egui::Context>>>,
+    request: TrayRequest,
+    wake_root: Option<&(dyn Fn(u64) + Send + Sync)>,
+) {
     if let Some(mut queue) = lock_or_log!(requests, "запросы трея") {
         queue.push(request);
     }
     if let Some(ctx) = get_wake_ctx(wake_ctx) {
-        ctx.request_repaint();
+        // Будим именно root viewport: его `App::logic` разбирает общую
+        // очередь. `request_repaint()` адресовал бы текущий viewport, и
+        // вызов из Tray Panel будил бы только саму панель.
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        let root_pass = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
+        if let Some(wake_root) = wake_root {
+            wake_root(root_pass);
+        }
     }
 }
 
@@ -848,12 +877,32 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_icon(icon);
     }
 
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
 
-    eframe::run_native(
+    // Свой EventLoop нужен, чтобы получить публичный EventLoopProxy для
+    // гарантированного пробуждения root. eframe::run_native не отдаёт proxy.
+    let mut builder = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event();
+    if let Some(hook) = options.event_loop_builder.take() {
+        hook(&mut builder);
+    }
+    let event_loop = builder.build().map_err(eframe::Error::WinitEventLoop)?;
+
+    let proxy = Arc::new(Mutex::new(event_loop.create_proxy()));
+    let wake: RootWake = Arc::new(move |cumulative_pass_nr| {
+        if let Ok(proxy) = proxy.lock() {
+            let _ = proxy.send_event(eframe::UserEvent::RequestRepaint {
+                viewport_id: egui::ViewportId::ROOT,
+                when: Instant::now(),
+                cumulative_pass_nr,
+            });
+        }
+    });
+    let _ = ROOT_WAKE.set(wake);
+
+    let mut app = eframe::create_native(
         "Endless Dream",
         options,
         Box::new(move |cc| {
@@ -964,5 +1013,91 @@ fn main() -> eframe::Result<()> {
                 Arc::clone(&tray_panel),
             )))
         }),
-    )
+        &event_loop,
+    );
+
+    let result = event_loop
+        .run_app(&mut app)
+        .map_err(eframe::Error::WinitEventLoop);
+    result
+}
+
+#[cfg(test)]
+mod tray_wake_tests {
+    use super::{TrayRequest, enqueue_tray_request, enqueue_tray_request_inner};
+    use crate::TrayRequests;
+    use eframe::egui::{self, ViewportId};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// Прямой wake должен вызываться на каждый enqueue, даже если egui уже
+    /// считает repaint ROOT ожидающим.
+    #[test]
+    fn direct_wake_survives_outstanding_repaint() {
+        let ctx = egui::Context::default();
+        let panel_id = ViewportId::from_hash_of("test-tray-panel-wake");
+        let queue: TrayRequests = Arc::new(Mutex::new(Vec::new()));
+        let wake = Arc::new(Mutex::new(Some(ctx.clone())));
+        let calls = AtomicUsize::new(0);
+
+        let mut input = egui::RawInput::default();
+        input.viewport_id = panel_id;
+        input
+            .viewports
+            .insert(panel_id, egui::ViewportInfo::default());
+
+        let _ = ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx();
+            let pass = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
+            let wake_root = |reported_pass: u64| {
+                assert_eq!(reported_pass, pass);
+                calls.fetch_add(1, Ordering::Relaxed);
+            };
+
+            enqueue_tray_request_inner(&queue, &wake, TrayRequest::Next, Some(&wake_root));
+            // После первого запроса repaint уже ожидает обработки; второй
+            // enqueue обязан всё равно вызвать прямой wake.
+            assert!(ctx.has_requested_repaint_for(&ViewportId::ROOT));
+            enqueue_tray_request_inner(&queue, &wake, TrayRequest::Prev, Some(&wake_root));
+            assert!(ctx.has_requested_repaint_for(&ViewportId::ROOT));
+        });
+
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            queue.lock().expect("очередь запросов").len(),
+            2,
+            "порядок и количество запросов не должны меняться"
+        );
+    }
+
+    /// Команда из дочернего viewport (Tray Panel) должна будить ROOT:
+    /// именно его `App::logic` забирает очередь.
+    #[test]
+    fn enqueue_from_child_viewport_wakes_root() {
+        let ctx = egui::Context::default();
+        let panel_id = ViewportId::from_hash_of("test-tray-panel");
+        let queue: TrayRequests = Arc::new(Mutex::new(Vec::new()));
+        let wake = Arc::new(Mutex::new(Some(ctx.clone())));
+
+        let mut input = egui::RawInput::default();
+        input.viewport_id = panel_id;
+        input
+            .viewports
+            .insert(panel_id, egui::ViewportInfo::default());
+
+        let _ = ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx();
+            assert_eq!(ctx.viewport_id(), panel_id);
+            enqueue_tray_request(&queue, &wake, TrayRequest::Next);
+            assert!(
+                ctx.has_requested_repaint_for(&ViewportId::ROOT),
+                "root viewport должен быть разбужен"
+            );
+        });
+
+        assert!(
+            !queue.lock().expect("очередь запросов").is_empty(),
+            "запрос должен остаться в очереди"
+        );
+    }
 }
