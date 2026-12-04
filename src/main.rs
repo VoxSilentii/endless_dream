@@ -74,6 +74,22 @@ pub(crate) struct TrayMenuIds {
     prev: MenuId,
 }
 
+/// Хэндлы пунктов меню, чьи подписи зависят только от языка интерфейса.
+///
+/// `MenuId` в `TrayMenuIds` нужен обработчику событий, а `MenuItem` здесь —
+/// чтобы UI-поток менял текст уже созданных нативных пунктов через
+/// `set_text`, не пересобирая меню.
+///
+/// На Linux обновление на месте недоступно (меню живёт в GTK-потоке), но
+/// структура всё равно создаётся в `build_tray`, поэтому поля не читаются.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+struct TrayMenuLabels {
+    show: MenuItem,
+    next: MenuItem,
+    prev: MenuItem,
+    quit: MenuItem,
+}
+
 /// Иконка трея и точечные хэндлы для обновления текста/подсказки.
 ///
 /// Меню не пересобирается: `MenuItem` — дешёвый Rc-хэндл, его текст можно
@@ -87,7 +103,13 @@ pub(crate) struct Tray {
     icon: tray_icon::TrayIcon,
     #[cfg(not(target_os = "linux"))]
     play_pause_item: MenuItem,
+    #[cfg(not(target_os = "linux"))]
+    menu_labels: TrayMenuLabels,
     last_play_pause_text: String,
+    last_show_text: String,
+    last_next_text: String,
+    last_prev_text: String,
+    last_quit_text: String,
     last_tooltip: String,
 }
 
@@ -99,18 +121,67 @@ impl Tray {
         Self {
             _thread: thread,
             last_play_pause_text: "Play".to_owned(),
+            last_show_text: i18n::tr("Show", "Показать").to_owned(),
+            last_next_text: i18n::tr("Next", "Следующий").to_owned(),
+            last_prev_text: i18n::tr("Prev", "Предыдущий").to_owned(),
+            last_quit_text: i18n::tr("Quit", "Выход").to_owned(),
             last_tooltip: "Endless Dream".to_owned(),
         }
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn new(icon: tray_icon::TrayIcon, play_pause_item: MenuItem) -> Self {
+    fn new(
+        icon: tray_icon::TrayIcon,
+        play_pause_item: MenuItem,
+        menu_labels: TrayMenuLabels,
+    ) -> Self {
         Self {
             icon,
             play_pause_item,
+            menu_labels,
             last_play_pause_text: "Play".to_owned(),
+            last_show_text: i18n::tr("Show", "Показать").to_owned(),
+            last_next_text: i18n::tr("Next", "Следующий").to_owned(),
+            last_prev_text: i18n::tr("Prev", "Предыдущий").to_owned(),
+            last_quit_text: i18n::tr("Quit", "Выход").to_owned(),
             last_tooltip: "Endless Dream".to_owned(),
         }
+    }
+
+    /// Обновляет подписи пунктов, зависящих от языка (`Show/Next/Prev/Quit`).
+    ///
+    /// Строки сравниваются с прошлым значением: `set_text` — syscall, поэтому
+    /// при неизменном языке не дёргаем его каждый кадр. Play/Pause приходит
+    /// отдельно в `update_status`: его текст зависит ещё и от состояния.
+    pub(crate) fn update_labels(&mut self, show: &str, next: &str, prev: &str, quit: &str) {
+        let show_changed = self.last_show_text != show;
+        let next_changed = self.last_next_text != next;
+        let prev_changed = self.last_prev_text != prev;
+        let quit_changed = self.last_quit_text != quit;
+        if !(show_changed || next_changed || prev_changed || quit_changed) {
+            return;
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            if show_changed {
+                self.menu_labels.show.set_text(show);
+            }
+            if next_changed {
+                self.menu_labels.next.set_text(next);
+            }
+            if prev_changed {
+                self.menu_labels.prev.set_text(prev);
+            }
+            if quit_changed {
+                self.menu_labels.quit.set_text(quit);
+            }
+        }
+
+        self.last_show_text = show.to_owned();
+        self.last_next_text = next.to_owned();
+        self.last_prev_text = prev.to_owned();
+        self.last_quit_text = quit.to_owned();
     }
 
     /// Обновляет текст пункта Play/Pause и подсказку иконки.
@@ -216,7 +287,9 @@ fn load_window_icon(bytes: &[u8]) -> Option<egui::IconData> {
 }
 
 /// Создаёт меню и сам TrayIcon. Вызывается в подходящем для платформы потоке.
-fn build_tray(icon: Icon) -> Result<(tray_icon::TrayIcon, TrayMenuIds, MenuItem), String> {
+fn build_tray(
+    icon: Icon,
+) -> Result<(tray_icon::TrayIcon, TrayMenuIds, MenuItem, TrayMenuLabels), String> {
     let show_item = MenuItem::new(i18n::tr("Show", "Показать"), true, None);
     let play_pause_item = MenuItem::new(i18n::tr("Play", "Играть"), true, None);
     let next_item = MenuItem::new(i18n::tr("Next", "Следующий"), true, None);
@@ -232,6 +305,14 @@ fn build_tray(icon: Icon) -> Result<(tray_icon::TrayIcon, TrayMenuIds, MenuItem)
     };
     // Дешёвый Rc-хэндл: через него UI-поток меняет текст «Play»/«Pause».
     let play_pause_handle = play_pause_item.clone();
+    // Остальные подписи зависят только от языка; храним хэндлы, чтобы
+    // перелокализовывать их на месте без пересборки меню.
+    let labels = TrayMenuLabels {
+        show: show_item.clone(),
+        next: next_item.clone(),
+        prev: prev_item.clone(),
+        quit: quit_item.clone(),
+    };
 
     let menu = Menu::new();
     menu.append(&show_item)
@@ -266,7 +347,7 @@ fn build_tray(icon: Icon) -> Result<(tray_icon::TrayIcon, TrayMenuIds, MenuItem)
         )
     })?;
 
-    Ok((tray, ids, play_pause_handle))
+    Ok((tray, ids, play_pause_handle, labels))
 }
 
 #[cfg(target_os = "linux")]
@@ -288,7 +369,7 @@ pub(crate) fn create_tray() -> (Option<Tray>, Option<TrayMenuIds>) {
             };
 
             match tray_result {
-                Ok((tray, ids, _play_pause_item)) => {
+                Ok((tray, ids, _play_pause_item, _labels)) => {
                     if sender.send(Ok(ids)).is_ok() {
                         // Иконка остаётся живой, пока работает GTK main loop.
                         gtk::main();
@@ -333,7 +414,9 @@ pub(crate) fn create_tray() -> (Option<Tray>, Option<TrayMenuIds>) {
     };
 
     match build_tray(icon) {
-        Ok((icon, ids, play_pause_item)) => (Some(Tray::new(icon, play_pause_item)), Some(ids)),
+        Ok((icon, ids, play_pause_item, labels)) => {
+            (Some(Tray::new(icon, play_pause_item, labels)), Some(ids))
+        }
         Err(error) => {
             // Трей не критичен для работы плеера: сообщение увидит UI,
             // а здесь оставляем след для запуска из терминала.

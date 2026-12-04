@@ -298,6 +298,14 @@ impl MusicPlayerApp {
         }
 
         if let Some(tray) = self.tray.as_mut() {
+            // Подписи, зависящие только от языка. Метод сам сравнивает с
+            // прошлым значением, поэтому syscall'ы только при смене EN/RU.
+            tray.update_labels(
+                tr("Show", "Показать"),
+                tr("Next", "Следующий"),
+                tr("Prev", "Предыдущий"),
+                tr("Quit", "Выход"),
+            );
             tray.update_status(play_pause_text, &tooltip);
         }
     }
