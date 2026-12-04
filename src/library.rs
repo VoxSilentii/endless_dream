@@ -11,6 +11,15 @@ const MAX_ENTRIES_SCANNED: usize = 200_000;
 /// Потолок на размер библиотеки (треков).
 const MAX_TRACKS: usize = 50_000;
 
+/// Максимальный размер embedded-обложки. Общий для чтения (`library`) и
+/// декодирования (`ui::covers`), чтобы не дублировать лимит.
+pub(crate) const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
+
+/// Помещается ли обложка в лимит. Проверяется до лишнего `to_vec()`.
+pub(crate) fn cover_size_is_allowed(size: usize) -> bool {
+    size <= MAX_COVER_BYTES
+}
+
 /// Расширения, которые плеер умеет и читать (lofty), и воспроизводить (rodio
 /// с `symphonia-all`). Единственный источник истины: список использует и
 /// сканирование папок, и диалог выбора файлов в ui.rs.
@@ -273,6 +282,11 @@ pub fn read_cover(path: &Path) -> Option<Vec<u8>> {
         .or_else(|| tagged_file.first_tag())?;
 
     let picture: &Picture = tag.pictures().first()?;
+    // Проверяем размер до копирования. Lofty уже разобрал тег, но лишний
+    // `to_vec()` для заведомо отбрасываемой обложки не нужен.
+    if !cover_size_is_allowed(picture.data().len()) {
+        return None;
+    }
     Some(picture.data().to_vec())
 }
 
@@ -285,7 +299,14 @@ pub fn format_duration(duration: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{fix_tag_encoding, parse_replay_gain};
+    use super::{MAX_COVER_BYTES, cover_size_is_allowed, fix_tag_encoding, parse_replay_gain};
+
+    #[test]
+    fn cover_size_limit_is_inclusive_and_shared() {
+        assert!(cover_size_is_allowed(0));
+        assert!(cover_size_is_allowed(MAX_COVER_BYTES));
+        assert!(!cover_size_is_allowed(MAX_COVER_BYTES + 1));
+    }
 
     fn assert_close(actual: f32, expected: f32) {
         assert!(

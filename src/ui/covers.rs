@@ -15,7 +15,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 const COVER_SIDE: u32 = 64;
 
 /// Сколько обложек держать в очереди. Без лимита быстрая прокрутка ставила
@@ -119,11 +118,12 @@ impl MusicPlayerApp {
 
 fn load_cover(path: &Path) -> Option<CoverImage> {
     let bytes = library::read_cover(path)?;
-    if bytes.len() > MAX_COVER_BYTES {
+    if !library::cover_size_is_allowed(bytes.len()) {
         eprintln!(
-            "{} {} > {MAX_COVER_BYTES}",
+            "{} {} > {}",
             crate::i18n::tr("Cover skipped:", "Обложка пропущена:"),
-            bytes.len()
+            bytes.len(),
+            library::MAX_COVER_BYTES
         );
         return None;
     }
