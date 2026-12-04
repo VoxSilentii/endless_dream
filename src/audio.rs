@@ -1,13 +1,72 @@
 use rodio::{Decoder, OutputStream, Sink, Source};
 
+use crate::i18n::tr;
+use crate::state::DEFAULT_VOLUME;
+
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
+
+/// Границы линейного ReplayGain, синхронизированные с
+/// `library::parse_replay_gain` (dB ограничен -20..+20 → 0.1..10.0).
+const MIN_TRACK_GAIN: f32 = 0.1;
+const MAX_TRACK_GAIN: f32 = 10.0;
+
+/// Приводит ReplayGain к безопасному линейному коэффициенту.
+///
+/// `library` уже ограничивает dB, но значение приходит из UI-потока:
+/// NaN, бесконечность и выход за диапазон не должны попасть в `Sink`.
+fn sanitize_track_gain(gain: f32) -> f32 {
+    if gain.is_finite() {
+        gain.clamp(MIN_TRACK_GAIN, MAX_TRACK_GAIN)
+    } else {
+        1.0
+    }
+}
+
+/// ReplayGain текущего трека.
+///
+/// Отдельный тип, чтобы инвариант «gain сбрасывается перед новым Play и не
+/// переживает Stop» был явным и тестируемым: если файл не откроется, в поле
+/// останется нейтральный 1.0, а не коррекция предыдущего трека.
+#[derive(Debug)]
+struct TrackGain {
+    value: f32,
+}
+
+impl TrackGain {
+    fn new() -> Self {
+        Self { value: 1.0 }
+    }
+
+    /// Сбрасывает коррекцию перед открытием нового трека.
+    fn reset(&mut self) {
+        self.value = 1.0;
+    }
+
+    /// Применяет тег и возвращает итоговый коэффициент для `Sink`.
+    fn apply(&mut self, replay_gain: f32) -> f32 {
+        self.value = sanitize_track_gain(replay_gain);
+        self.value
+    }
+
+    fn value(&self) -> f32 {
+        self.value
+    }
+}
+
+/// Блокирует аудиосостояние через общий `lock_or_log!`.
+///
+/// Отдельная обёртка оставлена только ради типа: вызывающие не должны
+/// заботиться об имени в логе, а `AudioState` всегда пишется одинаково.
+fn lock_state(state: &Mutex<AudioState>) -> Option<MutexGuard<'_, AudioState>> {
+    lock_or_log!(state, "Аудиосостояние")
+}
 
 /// Команды аудиопотоку.
 #[derive(Debug)]
@@ -17,6 +76,10 @@ pub enum AudioCommand {
         /// Длительность из тегов — используется, если декодер не смог
         /// определить её сам (для многих MP3 `total_duration()` равен None).
         fallback_duration: Duration,
+        /// Линейный коэффициент ReplayGain (1.0 — тега нет). Применяется
+        /// только к этому треку: пользовательская громкость остаётся в
+        /// `AudioState.volume` и не умножается на gain.
+        replay_gain: f32,
     },
     Pause,
     Resume,
@@ -50,7 +113,7 @@ impl Default for AudioState {
             is_paused: false,
             position: Duration::ZERO,
             duration: Duration::ZERO,
-            volume: 0.7,
+            volume: DEFAULT_VOLUME,
             error: None,
             finished: false,
             error_is_fatal: false,
@@ -80,8 +143,8 @@ impl AudioController {
 
     pub fn send(&self, command: AudioCommand) {
         if self.command_tx.send(command).is_err() {
-            if let Ok(mut state) = self.state.lock() {
-                state.error = Some("Аудиопоток завершился".to_string());
+            if let Some(mut state) = lock_state(&self.state) {
+                state.error = Some(tr("Audio stream ended", "Аудиопоток завершился").to_string());
                 state.error_is_fatal = true;
                 state.is_playing = false;
                 state.is_paused = false;
@@ -91,7 +154,9 @@ impl AudioController {
     }
 
     pub fn get_state(&self) -> AudioState {
-        self.state.lock().map(|state| state.clone()).unwrap_or_default()
+        lock_state(&self.state)
+            .map(|state| state.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -100,8 +165,14 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
     let (_stream, stream_handle) = match OutputStream::try_default() {
         Ok(output) => output,
         Err(err) => {
-            if let Ok(mut state) = shared_state.lock() {
-                state.error = Some(format!("Не удалось открыть аудиоустройство: {err}"));
+            if let Some(mut state) = lock_state(&shared_state) {
+                state.error = Some(format!(
+                    "{} {err}",
+                    tr(
+                        "Could not open audio device:",
+                        "Не удалось открыть аудиоустройство:"
+                    )
+                ));
                 state.error_is_fatal = true;
                 state.is_playing = false;
                 state.is_paused = false;
@@ -113,7 +184,10 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
 
     let mut sink: Option<Sink> = None;
     let mut current_duration = Duration::ZERO;
-    let mut volume = 0.7_f32;
+    let mut volume = DEFAULT_VOLUME;
+    // ReplayGain текущего трека. Храним отдельно от `volume`, иначе
+    // `SetVolume` затирал бы коррекцию при первом движении слайдера.
+    let mut track_gain = TrackGain::new();
     // Команды, отложенные коалесингом `Play` (см. `queue_command`).
     let mut pending: VecDeque<AudioCommand> = VecDeque::new();
 
@@ -136,12 +210,13 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                 AudioCommand::Play {
                     path,
                     fallback_duration,
+                    replay_gain,
                 } => {
                     // Сбрасываем состояние прошлого трека сразу при получении
                     // команды, ещё до открытия файла: иначе UI успеет увидеть
                     // старое «играет»/«доиграл» и перескочить через трек,
                     // пока декодер только открывается.
-                    if let Ok(mut state) = shared_state.lock() {
+                    if let Some(mut state) = lock_state(&shared_state) {
                         state.error = None;
                         state.error_is_fatal = false;
                         state.finished = false;
@@ -154,6 +229,7 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                     if let Some(old_sink) = sink.take() {
                         old_sink.stop();
                     }
+                    track_gain.reset();
 
                     // Большие файлы не открываем: Decoder::new/total_duration()
                     // умеют сканировать весь файл и блокировать аудиопоток
@@ -167,8 +243,10 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                         set_error(
                             &shared_state,
                             format!(
-                                "Файл слишком большой ({} MB). Максимум 100 MB.",
-                                file_size / 1024 / 1024
+                                "{} ({} MB). {} 100 MB.",
+                                tr("File is too large", "Файл слишком большой"),
+                                file_size / 1024 / 1024,
+                                tr("Maximum is", "Максимум")
                             ),
                         );
                         continue; // пропускаем этот Play, не открываем Decoder
@@ -207,13 +285,17 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
 
                                     match Sink::try_new(&stream_handle) {
                                         Ok(new_sink) => {
-                                            new_sink.set_volume(volume);
+                                            // ReplayGain применяем только при
+                                            // запуске трека и запоминаем, чтобы
+                                            // SetVolume не сбрасывал коррекцию.
+                                            let track_gain = track_gain.apply(replay_gain);
+                                            new_sink.set_volume(volume * track_gain);
                                             new_sink.append(source);
 
                                             current_duration = duration;
                                             sink = Some(new_sink);
 
-                                            if let Ok(mut state) = shared_state.lock() {
+                                            if let Some(mut state) = lock_state(&shared_state) {
                                                 state.is_playing = true;
                                                 state.is_paused = false;
                                                 state.position = Duration::ZERO;
@@ -225,7 +307,13 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                                             }
                                         }
                                         Err(err) => {
-                                            set_error(&shared_state, format!("Ошибка Sink: {err}"));
+                                            set_error(
+                                                &shared_state,
+                                                format!(
+                                                    "{} {err}",
+                                                    tr("Sink error:", "Ошибка Sink:")
+                                                ),
+                                            );
                                         }
                                     }
                                 }
@@ -237,7 +325,8 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                                     set_error(
                                         &shared_state,
                                         format!(
-                                            "Ошибка декодирования '{}' (.{ext}): {err}",
+                                            "{} '{}' (.{ext}): {err}",
+                                            tr("Decoding error", "Ошибка декодирования"),
                                             path.display()
                                         ),
                                     );
@@ -247,17 +336,20 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                         Err(err) => {
                             set_error(
                                 &shared_state,
-                                format!("Ошибка открытия файла '{}': {err}", path.display()),
+                                format!(
+                                    "{} '{}': {err}",
+                                    tr("Could not open file", "Ошибка открытия файла"),
+                                    path.display()
+                                ),
                             );
                         }
                     }
                 }
 
                 AudioCommand::Pause => {
-
                     if let Some(ref current_sink) = sink {
                         current_sink.pause();
-                        if let Ok(mut state) = shared_state.lock() {
+                        if let Some(mut state) = lock_state(&shared_state) {
                             state.is_paused = true;
                             state.is_playing = false;
                         }
@@ -267,7 +359,7 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                 AudioCommand::Resume => {
                     if let Some(ref current_sink) = sink {
                         current_sink.play();
-                        if let Ok(mut state) = shared_state.lock() {
+                        if let Some(mut state) = lock_state(&shared_state) {
                             state.is_paused = false;
                             state.is_playing = true;
                         }
@@ -283,7 +375,8 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                         old_sink.stop();
                     }
                     current_duration = Duration::ZERO;
-                    if let Ok(mut state) = shared_state.lock() {
+                    track_gain.reset();
+                    if let Some(mut state) = lock_state(&shared_state) {
                         state.is_playing = false;
                         state.is_paused = false;
                         state.position = Duration::ZERO;
@@ -297,9 +390,9 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                 AudioCommand::SetVolume(value) => {
                     volume = value.clamp(0.0, 1.0);
                     if let Some(ref current_sink) = sink {
-                        current_sink.set_volume(volume);
+                        current_sink.set_volume(volume * track_gain.value());
                     }
-                    if let Ok(mut state) = shared_state.lock() {
+                    if let Some(mut state) = lock_state(&shared_state) {
                         state.volume = volume;
                     }
                 }
@@ -312,7 +405,7 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                         // правки rodio (Sink не Clone, таймаута нет).
                         match current_sink.try_seek(position) {
                             Ok(()) => {
-                                if let Ok(mut state) = shared_state.lock() {
+                                if let Some(mut state) = lock_state(&shared_state) {
                                     // Успешная перемотка отменяет «доиграл»:
                                     // иначе UI может переключить трек, пока
                                     // аудиопоток ещё не обновил позицию.
@@ -337,7 +430,7 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
             let position = current_sink.get_pos();
             let empty = current_sink.empty();
 
-            if let Ok(mut state) = shared_state.lock() {
+            if let Some(mut state) = lock_state(&shared_state) {
                 state.position = position;
                 state.duration = current_duration;
                 state.is_playing = !current_sink.is_paused() && !empty;
@@ -393,7 +486,7 @@ fn queue_command(
 }
 
 fn set_error(shared_state: &Arc<Mutex<AudioState>>, message: String) {
-    if let Ok(mut state) = shared_state.lock() {
+    if let Some(mut state) = lock_state(shared_state) {
         state.error = Some(message);
         state.error_is_fatal = true;
         // Ошибка воспроизведения: звука нет, UI не должен показывать «играет».
@@ -407,7 +500,9 @@ fn set_error(shared_state: &Arc<Mutex<AudioState>>, message: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioCommand, queue_command};
+    use super::{
+        AudioCommand, MAX_TRACK_GAIN, MIN_TRACK_GAIN, TrackGain, queue_command, sanitize_track_gain,
+    };
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::mpsc;
@@ -417,6 +512,7 @@ mod tests {
         AudioCommand::Play {
             path: PathBuf::from(path),
             fallback_duration: Duration::from_secs(1),
+            replay_gain: 1.0,
         }
     }
 
@@ -454,5 +550,34 @@ mod tests {
             other => panic!("ожидался Play, получено {other:?}"),
         }
         assert!(matches!(&pending[2], AudioCommand::Stop));
+    }
+
+    #[test]
+    fn replay_gain_is_sanitized_before_sink() {
+        assert_eq!(sanitize_track_gain(f32::NAN), 1.0);
+        assert_eq!(sanitize_track_gain(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_track_gain(0.0), MIN_TRACK_GAIN);
+        assert_eq!(sanitize_track_gain(100.0), MAX_TRACK_GAIN);
+        assert_eq!(sanitize_track_gain(0.5), 0.5);
+    }
+
+    #[test]
+    fn failed_play_does_not_keep_previous_track_gain() {
+        let mut gain = TrackGain::new();
+        assert_eq!(gain.apply(0.5), 0.5);
+
+        // Новый Play сбрасывает коррекцию ещё до открытия файла.
+        gain.reset();
+
+        // Файл не открылся — `apply` не вызывался, gain остаётся нейтральным.
+        assert_eq!(gain.value(), 1.0);
+    }
+
+    #[test]
+    fn stop_resets_track_gain() {
+        let mut gain = TrackGain::new();
+        gain.apply(2.0);
+        gain.reset();
+        assert_eq!(gain.value(), 1.0);
     }
 }
