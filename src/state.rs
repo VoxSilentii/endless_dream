@@ -79,7 +79,7 @@ pub struct SavedState {
     pub active_playlist: usize,
     #[serde(default)]
     pub tray_enabled: bool,
-    #[serde(default = "default_volume")]
+    #[serde(default = "default_volume", deserialize_with = "deserialize_volume")]
     pub volume: f32,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
@@ -158,6 +158,45 @@ pub(crate) const DEFAULT_VOLUME: f32 = 0.7;
 
 fn default_volume() -> f32 {
     DEFAULT_VOLUME
+}
+
+/// Приводит громкость к инварианту `0.0..=1.0`.
+///
+/// JSON не умеет хранить NaN/бесконечность, но значение может стать
+/// неконечным после преобразования числа (например, `1e308` в `f32`)
+/// или прийти из будущей миграции. Такие значения заменяем дефолтом,
+/// чтобы они не попали в UI и не сохранились обратно.
+fn normalize_volume(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_VOLUME
+    }
+}
+
+/// Читает громкость терпимо к повреждённому полю.
+///
+/// Обычная десериализация `f32` на неверном типе возвращает ошибку и
+/// выбрасывает весь `state.json`. Здесь любое значение поля принимается и
+/// превращается в число: корректный JSON number нормализуется, всё
+/// остальное (null, строка, bool, массив, объект) даёт дефолт, а остальные
+/// поля состояния читаются как обычно.
+fn deserialize_volume<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let volume = match value {
+        serde_json::Value::Number(number) => number
+            .as_f64()
+            .filter(|value| value.is_finite())
+            // Клампим в f64 до приведения к f32: иначе `1e308` стал бы
+            // бесконечностью и потерял бы очевидный смысл «слишком громко».
+            .map(|value| value.clamp(0.0, 1.0) as f32)
+            .unwrap_or(DEFAULT_VOLUME),
+        _ => DEFAULT_VOLUME,
+    };
+    Ok(normalize_volume(volume))
 }
 
 fn default_ui_scale() -> f32 {
@@ -259,7 +298,13 @@ fn load_state_from(path: &Path) -> Option<SavedState> {
     }
 
     match serde_json::from_str::<SavedState>(&data) {
-        Ok(state) => Some(state),
+        Ok(mut state) => {
+            // Инвариант на границе загрузки: даже если десериализатор или
+            // будущая миграция пропустят недопустимое значение, в UI оно
+            // попадёт только конечным числом в 0.0..=1.0.
+            state.volume = normalize_volume(state.volume);
+            Some(state)
+        }
         Err(error) => {
             eprintln!(
                 "{} '{}' ({error})",
@@ -375,8 +420,8 @@ pub fn for_each_restored_track(paths: &[PathBuf], mut on_track: impl FnMut(Track
 #[cfg(test)]
 mod tests {
     use super::{
-        LEGACY_DEFAULT_PLAYLIST_NAME, Playlist, SavedState, load_state_from, next_playlist_name,
-        replace_file, save_state_to,
+        DEFAULT_VOLUME, LEGACY_DEFAULT_PLAYLIST_NAME, Playlist, SavedState, load_state_from,
+        next_playlist_name, normalize_volume, replace_file, save_state_to,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -547,5 +592,138 @@ mod tests {
 
         assert_eq!(next_playlist_name(&playlists), "Playlist 2");
         assert_eq!(next_playlist_name(&[]), "Playlist 1");
+    }
+
+    /// Поля, которые обязаны уцелеть при любом повреждённом `volume`.
+    fn assert_other_fields_preserved(state: &SavedState, case: &str) {
+        assert_eq!(state.playlists.len(), 1, "case {case}");
+        assert_eq!(state.playlists[0].name, "Playlist 1", "case {case}");
+        assert_eq!(
+            state.playlists[0].track_paths,
+            vec![PathBuf::from("a.mp3"), PathBuf::from("b.mp3")],
+            "case {case}"
+        );
+        assert_eq!(state.active_playlist, 0, "case {case}");
+        assert!(state.tray_enabled, "case {case}");
+        assert_eq!(state.ui_scale, 1.25, "case {case}");
+        assert_eq!(state.language, "ru", "case {case}");
+        assert_eq!(
+            state.last_opened_dir,
+            Some(PathBuf::from("C:/music")),
+            "case {case}"
+        );
+        assert_eq!(state.tray_panel_pos, Some([100.0, 200.0]), "case {case}");
+    }
+
+    /// Пишет временный state.json с подставленным значением `volume`.
+    fn load_with_volume(name: &str, volume: serde_json::Value) -> Option<SavedState> {
+        let dir = test_dir(&format!("volume_{name}"));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+
+        let mut value = serde_json::json!({
+            "playlists": [{
+                "name": "Playlist 1",
+                "track_paths": ["a.mp3", "b.mp3"]
+            }],
+            "active_playlist": 0,
+            "tray_enabled": true,
+            "ui_scale": 1.25,
+            "language": "ru",
+            "last_opened_dir": "C:/music",
+            "tray_panel_pos": [100.0, 200.0]
+        });
+        value["volume"] = volume;
+
+        let path = dir.join("state.json");
+        fs::write(&path, serde_json::to_string(&value).expect("json")).expect("write state");
+        let loaded = load_state_from(&path);
+        let _ = fs::remove_dir_all(&dir);
+        loaded
+    }
+
+    fn assert_loaded_volume(name: &str, volume: serde_json::Value, expected: f32) {
+        let loaded = load_with_volume(name, volume)
+            .unwrap_or_else(|| panic!("state с volume {name} не должен теряться"));
+        assert_eq!(loaded.volume, expected, "case {name}");
+        assert_other_fields_preserved(&loaded, name);
+    }
+
+    #[test]
+    fn volume_above_one_is_clamped_on_load() {
+        assert_loaded_volume("above_one", serde_json::json!(5.0), 1.0);
+    }
+
+    #[test]
+    fn negative_volume_is_clamped_on_load() {
+        assert_loaded_volume("negative", serde_json::json!(-2.0), 0.0);
+    }
+
+    #[test]
+    fn overflowing_volume_is_clamped_on_load() {
+        // 1e308 — конечное f64, но переполняется при приведении к f32.
+        assert_loaded_volume("overflow", serde_json::json!(1e308), 1.0);
+    }
+
+    #[test]
+    fn volume_boundaries_are_preserved() {
+        assert_loaded_volume("zero", serde_json::json!(0.0), 0.0);
+        assert_loaded_volume("one", serde_json::json!(1.0), 1.0);
+    }
+
+    #[test]
+    fn non_finite_volume_uses_default() {
+        assert_eq!(normalize_volume(f32::NAN), DEFAULT_VOLUME);
+        assert_eq!(normalize_volume(f32::INFINITY), DEFAULT_VOLUME);
+        assert_eq!(normalize_volume(f32::NEG_INFINITY), DEFAULT_VOLUME);
+    }
+
+    #[test]
+    fn null_volume_uses_default_and_keeps_state() {
+        assert_loaded_volume("null", serde_json::Value::Null, DEFAULT_VOLUME);
+    }
+
+    #[test]
+    fn string_volume_uses_default_and_keeps_state() {
+        // Числовая строка тоже считается повреждённым полем: старый формат
+        // хранит volume только как JSON number.
+        assert_loaded_volume("string", serde_json::json!("0.5"), DEFAULT_VOLUME);
+    }
+
+    #[test]
+    fn boolean_volume_uses_default_and_keeps_state() {
+        assert_loaded_volume("boolean", serde_json::json!(true), DEFAULT_VOLUME);
+    }
+
+    #[test]
+    fn array_volume_uses_default_and_keeps_state() {
+        assert_loaded_volume("array", serde_json::json!([0.5]), DEFAULT_VOLUME);
+    }
+
+    #[test]
+    fn object_volume_uses_default_and_keeps_state() {
+        assert_loaded_volume(
+            "object",
+            serde_json::json!({ "value": 0.5 }),
+            DEFAULT_VOLUME,
+        );
+    }
+
+    #[test]
+    fn missing_volume_uses_default() {
+        let dir = test_dir("volume_missing");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("state.json");
+        fs::write(
+            &path,
+            r#"{"playlists":[{"name":"Playlist 1","track_paths":["a.mp3"]}]}"#,
+        )
+        .expect("write state");
+
+        let loaded = load_state_from(&path).expect("state без volume должен читаться");
+        assert_eq!(loaded.volume, DEFAULT_VOLUME);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
