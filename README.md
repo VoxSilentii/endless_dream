@@ -1,27 +1,51 @@
+
 # Endless Dream
 
-Музыкальный плеер для Windows на Rust с пиксельным интерфейсом.
+A music player for Windows, written in Rust. Features a Pixel Art interface with a space-themed background.
+<img width="1591" height="918" alt="mainwin" src="https://github.com/user-attachments/assets/b9b15397-939b-4dba-af1e-d750c33e10b3" />
 
-<img width="800" alt="Endless Dream" src="assets/mainwin.png" />
+## Features
 
-## Возможности
+- Playback support for MP3, FLAC, WAV, OGG, AAC and M4A.
+- Music library scanning and metadata extraction.
+- Album artwork display.
+- ReplayGain support.
+- Multiple playlists.
+- Playlist creation, renaming and deletion.
+- Three playback repeat modes.
+- System tray playback controls.
+- Compact playback control panel.
+- English and Russian interface languages.
+- UI scaling from 80% to 200%.
+- Automatic saving of playlists and user preferences.
 
-- MP3, FLAC, WAV, OGG, AAC, M4A.
-- Несколько плейлистов: создание, переключение, переименование, удаление.
-- Английский (по умолчанию) и русский интерфейс; язык выбирается в настройках.
-- Системный трей: Play/Pause, следующий и предыдущий трек, компактная панель.
-- Рекурсивное сканирование папок, теги, обложки, ReplayGain.
-- Пиксельная сцена, масштаб интерфейса 0.8–2.0 (Ctrl + колесо).
-- Горячие клавиши: Space, Ctrl + стрелки, Delete.
-- Сохранение плейлистов, громкости, языка, масштаба и настроек трея.
+## Controls
 
-## Запуск
+| Shortcut | Action |
+|---|---|
+| `Space` | Play / Pause |
+| `Ctrl + ←` | Previous track |
+| `Ctrl + →` | Next track |
+| `Ctrl + ↑` | Increase volume |
+| `Ctrl + ↓` | Decrease volume |
+| `Delete` | Remove selected track |
+| `Ctrl + Mouse Wheel` | Change UI scale |
 
-Скачайте `endless_dream.exe` из раздела [Releases](https://github.com/VoxSilentii/endless_dream/releases) и запустите. Rust не требуется.
+## Installation
 
-## Сборка из исходников
+Download the latest version from [Releases](https://github.com/VoxSilentii/endless_dream/releases/latest) and run `endless_dream.exe`.
 
-Требуется Rust (edition 2024) и Windows 10/11.
+Rust is not required to run a prebuilt release.
+
+## Building from Source
+
+### Requirements
+
+- Windows 10 / 11
+- Rust Edition 2024
+- Cargo
+
+### Run
 
 ```bash
 git clone https://github.com/VoxSilentii/endless_dream.git
@@ -29,10 +53,24 @@ cd endless_dream
 cargo run --release
 ```
 
-Проверка:
+### Checks
 
 ```bash
 cargo fmt --check
 cargo check --all-targets
 cargo test
 ```
+
+## Technologies
+
+- **Rust** — core programming language.
+- **eframe / egui** — GUI framework.
+- **rodio / Symphonia** — audio playback and decoding.
+- **lofty** — audio metadata parsing.
+- **image** — image processing.
+- **tray-icon** — system tray integration.
+- **serde / serde_json** — serialization and state persistence.
+
+## License
+
+[MIT](LICENSE)
