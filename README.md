@@ -2,6 +2,7 @@
 # Endless Dream
 
 A music player for Windows, written in Rust. Features a Pixel Art interface with a space-themed background.
+
 <img width="1591" height="918" alt="mainwin" src="https://github.com/user-attachments/assets/b9b15397-939b-4dba-af1e-d750c33e10b3" />
 
 ## Features
