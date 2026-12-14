@@ -1,7 +1,7 @@
-
 # Endless Dream
 
 A music player for Windows, written in Rust. Features a Pixel Art interface with a space-themed background.
+
 <img width="1591" height="918" alt="mainwin" src="https://github.com/user-attachments/assets/b9b15397-939b-4dba-af1e-d750c33e10b3" />
 
 ## Features
@@ -43,12 +43,14 @@ YouTube integration requires the external `yt-dlp.exe` executable; it is not bun
 
 Endless Dream looks for `yt-dlp.exe` in this order:
 
-1. next to the Endless Dream executable (`endless_dream.exe`);
-2. at the previously selected path;
-3. in the system Downloads folder;
-4. in `PATH`.
+1. Next to the Endless Dream executable (`endless_dream.exe`).
+2. At the previously selected path.
+3. In the system Downloads folder.
+4. In `PATH`.
 
-If no working `yt-dlp.exe` is found, choose it manually in the YouTube window. The selected path is saved for future launches. Endless Dream does not download or install yt-dlp automatically. Download it from the official page: https://github.com/yt-dlp/yt-dlp/releases/latest
+If no working `yt-dlp.exe` is found, choose it manually in the YouTube window. The selected path is saved for future launches. Endless Dream does not download or install yt-dlp automatically.
+
+Download yt-dlp from the official page: https://github.com/yt-dlp/yt-dlp/releases/latest
 
 ## Building from Source
 
