@@ -14,6 +14,17 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
+
+/// Результат автоматического добавления скачанного трека в плейлист.
+/// `KeptInDownloads` означает, что файл сохранён, но состав плейлиста
+/// менять было нельзя (сканирование/восстановление) или файл недоступен.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DownloadIntegration {
+    Added,
+    AlreadyPresent,
+    KeptInDownloads,
+}
 
 /// Считает пути одним и тем же файлом с учётом правил ОС.
 ///
@@ -94,6 +105,26 @@ fn same_known_metadata(existing: &Track, candidate: &Track) -> bool {
 
 fn is_duplicate_track(existing: &Track, candidate: &Track) -> bool {
     same_file_path(&existing.path, &candidate.path) || same_known_metadata(existing, candidate)
+}
+
+/// Добавляет трек в конец плейлиста, если такого ещё нет. Отдельная чистая
+/// функция: интеграцию скачанного трека можно проверить без `MusicPlayerApp`.
+fn push_downloaded_track(
+    tracks: &mut Vec<Track>,
+    missing: &mut Vec<PathBuf>,
+    track: Track,
+) -> bool {
+    if tracks
+        .iter()
+        .any(|existing| is_duplicate_track(existing, &track))
+    {
+        return false;
+    }
+
+    // Файл стал доступен — не сохраняем его ещё и как «недоступный».
+    missing.retain(|path| !same_file_path(path, &track.path));
+    tracks.push(track);
+    true
 }
 
 impl MusicPlayerApp {
@@ -266,6 +297,71 @@ impl MusicPlayerApp {
         self.save_state_if_changed();
     }
 
+    /// Добавляет успешно скачанный файл в текущий плейлист.
+    ///
+    /// Вызывается только на UI-потоке после `DownloadEvent::Finished(Ok(_))`.
+    /// Пока идёт сканирование или восстановление, состав плейлиста менять
+    /// нельзя: файл остаётся в Downloads, а окно сообщает об этом.
+    ///
+    /// Название/исполнитель берутся из уже проверенных метаданных YouTube, а не
+    /// из повторного чтения файла: так большой M4A не парсится на UI-потоке и
+    /// не превращается в placeholder с нулевой длительностью (а значит, и в
+    /// потенциальный дубликат при повторном скачивании).
+    pub(super) fn add_downloaded_track(
+        &mut self,
+        path: &Path,
+        title: &str,
+        artist: &str,
+        duration: Option<Duration>,
+    ) -> DownloadIntegration {
+        // Те же блокировки, что и у `playlists_locked()`: смена состава
+        // плейлиста во время фонового сканирования/восстановления потеряла бы
+        // пользовательские изменения.
+        if self.restore_receiver.is_some() || self.is_scanning {
+            return DownloadIntegration::KeptInDownloads;
+        }
+
+        if !path.is_file() {
+            return DownloadIntegration::KeptInDownloads;
+        }
+
+        let fallback_title = path
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .unwrap_or("Unknown");
+        let title = title.trim();
+        let artist = artist.trim();
+        let track = Track {
+            path: path.to_path_buf(),
+            title: if title.is_empty() {
+                fallback_title.to_string()
+            } else {
+                title.to_string()
+            },
+            artist: if artist.is_empty() {
+                tr("Unknown Artist", "Неизвестный исполнитель").to_string()
+            } else {
+                artist.to_string()
+            },
+            album: tr("Unknown Album", "Неизвестный альбом").to_string(),
+            duration: duration.unwrap_or(Duration::ZERO),
+            replay_gain: 1.0,
+        };
+
+        if push_downloaded_track(
+            &mut self.tracks,
+            &mut self.missing_playlist_paths,
+            track,
+        ) {
+            self.status =
+                tr("Downloaded track added", "Скачанный трек добавлен").to_string();
+            self.save_state_if_changed();
+            DownloadIntegration::Added
+        } else {
+            DownloadIntegration::AlreadyPresent
+        }
+    }
+
     /// Запуск сканирования в отдельном потоке.
     fn start_scan(&mut self, directory: PathBuf) {
         // Сканирование заменит плейлист целиком — фоновое восстановление
@@ -410,7 +506,7 @@ impl MusicPlayerApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_duplicate_track, same_file_path};
+    use super::{is_duplicate_track, push_downloaded_track, same_file_path};
     use crate::library::Track;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -514,5 +610,55 @@ mod tests {
             &track(first_path, "Song", 180),
             &track(second_path, "Song", 181)
         ));
+    }
+
+    #[test]
+    fn downloaded_track_is_added_once_and_missing_path_is_cleared() {
+        let dir = temp_dir("download_add");
+        let path = dir.join("Downloaded.m4a");
+        write_file(&path);
+
+        let mut tracks = Vec::new();
+        let mut missing = vec![path.clone()];
+        let added = push_downloaded_track(
+            &mut tracks,
+            &mut missing,
+            track(path.clone(), "Downloaded", 120),
+        );
+
+        assert!(added);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].path, path);
+        assert!(missing.is_empty(), "путь больше не недоступен");
+
+        // Повторное добавление того же файла — не дубликат записи.
+        let duplicate = push_downloaded_track(
+            &mut tracks,
+            &mut missing,
+            track(path, "Downloaded", 120),
+        );
+        assert!(!duplicate);
+        assert_eq!(tracks.len(), 1);
+    }
+
+    #[test]
+    fn downloaded_track_with_same_metadata_is_not_added_twice() {
+        let dir = temp_dir("download_metadata");
+        let first_path = dir.join("first.m4a");
+        let second_path = dir.join("second.m4a");
+        write_file(&first_path);
+        write_file(&second_path);
+
+        let mut tracks = vec![track(first_path, "Song", 180)];
+        let mut missing = Vec::new();
+
+        let added = push_downloaded_track(
+            &mut tracks,
+            &mut missing,
+            track(second_path, "Song", 180),
+        );
+
+        assert!(!added);
+        assert_eq!(tracks.len(), 1);
     }
 }

@@ -660,10 +660,6 @@ fn volume_control(ui: &mut egui::Ui) -> (egui::Response, Option<f32>) {
     if response.hovered() || response.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
-    let response = response.on_hover_text(tr(
-        "Volume — drag the slider",
-        "Громкость — перетащите ползунок",
-    ));
 
     // Геометрия дорожки в пикселях арта — та же, что у нарисованного ползунка.
     let (track_left, track_right) = (VOLUME_TRACK.0 as f32, VOLUME_TRACK.2 as f32);

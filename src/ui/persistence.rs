@@ -17,6 +17,8 @@ struct SavedSettings<'a> {
     last_opened_dir: Option<&'a Path>,
     /// Позиция панели трея, если её перетаскивали.
     tray_panel_pos: Option<[f32; 2]>,
+    /// Выбранный пользователем путь к yt-dlp.exe.
+    ytdlp_path: Option<&'a Path>,
 }
 
 /// Собирает снимок для записи на диск.
@@ -68,6 +70,7 @@ fn snapshot_for_save(
         language: crate::i18n::current().code().to_owned(),
         last_opened_dir: settings.last_opened_dir.map(Path::to_path_buf),
         tray_panel_pos: settings.tray_panel_pos,
+        ytdlp_path: settings.ytdlp_path.map(Path::to_path_buf),
     })
 }
 
@@ -94,6 +97,8 @@ fn state_signature(snapshot: &SavedState) -> u64 {
         .tray_panel_pos
         .map(|pos| pos.map(f32::to_bits))
         .hash(&mut hasher);
+    // Ручной выбор yt-dlp — тоже сохраняемое состояние.
+    snapshot.ytdlp_path.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -114,6 +119,7 @@ impl MusicPlayerApp {
                 tray_panel_pos: lock_or_log!(self.tray_panel, "состояние панели трея")
                     .filter(|state| state.moved)
                     .map(|state| [state.pos.x, state.pos.y]),
+                ytdlp_path: self.youtube.saved_path(),
             },
         )
     }
@@ -177,6 +183,7 @@ mod tests {
             ui_scale: 1.0,
             last_opened_dir: None,
             tray_panel_pos: None,
+            ytdlp_path: None,
         }
     }
 
@@ -253,6 +260,19 @@ mod tests {
         let mut second = snapshot_for_save(false, &[], &[], &playlists, 0, settings()).unwrap();
         first.last_opened_dir = None;
         second.last_opened_dir = Some(PathBuf::from("/music"));
+
+        assert_ne!(state_signature(&first), state_signature(&second));
+    }
+
+    /// Выбор yt-dlp тоже должен записываться на диск, а не ждать
+    /// следующего изменения плейлиста.
+    #[test]
+    fn signature_changes_with_ytdlp_path() {
+        let playlists = vec![Playlist::empty()];
+        let mut first = snapshot_for_save(false, &[], &[], &playlists, 0, settings()).unwrap();
+        let mut second = snapshot_for_save(false, &[], &[], &playlists, 0, settings()).unwrap();
+        first.ytdlp_path = None;
+        second.ytdlp_path = Some(PathBuf::from(r"C:\tools\yt-dlp.exe"));
 
         assert_ne!(state_signature(&first), state_signature(&second));
     }

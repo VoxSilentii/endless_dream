@@ -6,8 +6,10 @@ mod util;
 mod audio;
 mod i18n;
 mod library;
+mod m4a;
 mod state;
 mod ui;
+mod youtube;
 
 #[cfg(target_os = "windows")]
 mod windows_icon;

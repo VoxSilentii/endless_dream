@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 /// Пятый подряд fatal-отказ уже приводит к Stop: шестой запуск не делается.
 const MAX_CONSECUTIVE_FAILURES: u32 = 5;
 
+/// Минимальное время, в течение которого fatal-ошибка остаётся на экране,
+/// прежде чем плеер переключит трек или остановится.
+const MIN_FATAL_ERROR_DISPLAY: Duration = Duration::from_secs(2);
+
 /// Куда переключиться после естественного окончания трека.
 ///
 /// `None` — переключаться некуда (последний трек в `Normal`).
@@ -55,6 +59,8 @@ pub(super) struct ErrorStreak {
     limit_reached: bool,
     /// Остановка уже выполнена (по лимиту или из-за конца плейлиста).
     stopped: bool,
+    /// Когда текущая fatal-ошибка впервые попала в обработку UI.
+    error_visible_since: Option<Instant>,
 }
 
 impl ErrorStreak {
@@ -115,6 +121,26 @@ impl ErrorStreak {
         }
     }
 
+    /// Не позволяет заменить fatal-ошибку следующей информацией раньше,
+    /// чем она простоит на экране `MIN_FATAL_ERROR_DISPLAY`.
+    fn on_fatal_error_after(
+        &mut self,
+        current: Option<usize>,
+        tracks_len: usize,
+        mode: PlayMode,
+        now: Instant,
+    ) -> ErrorDecision {
+        let since = *self.error_visible_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < MIN_FATAL_ERROR_DISPLAY {
+            return ErrorDecision::Wait;
+        }
+        self.on_fatal_error(current, tracks_len, mode)
+    }
+
+    fn clear_error_display(&mut self) {
+        self.error_visible_since = None;
+    }
+
     #[cfg(test)]
     fn consecutive(&self) -> u32 {
         self.consecutive
@@ -148,6 +174,7 @@ impl MusicPlayerApp {
         self.seek_value = 0.0;
         self.seek_dragging = false;
         self.last_track_switch = Instant::now();
+        self.error_streak.clear_error_display();
 
         self.audio.send(AudioCommand::Play {
             path,
@@ -242,12 +269,14 @@ impl MusicPlayerApp {
         // в RepeatAll будет бесконечно перезапускаться на каждом кадре.
         // Перемотка тоже пишет `error`, но переключать из-за неё трек нельзя.
         if audio_state.error.is_some() && audio_state.error_is_fatal {
-            match self.error_streak.on_fatal_error(
+            match self.error_streak.on_fatal_error_after(
                 self.current_track,
                 self.tracks.len(),
                 self.play_mode,
+                Instant::now(),
             ) {
-                // Плеер уже остановлен — ждём действия пользователя.
+                // Плеер уже остановлен (или ошибка ещё не показана 2 секунды) —
+                // ждём, не меняя строку информации.
                 ErrorDecision::Wait => return,
                 ErrorDecision::Advance(next_index) => {
                     self.play_track(next_index);
@@ -272,6 +301,8 @@ impl MusicPlayerApp {
                     return;
                 }
             }
+        } else {
+            self.error_streak.clear_error_display();
         }
 
         // Счётчик сбрасывается только подтверждённым воспроизведением, а не
@@ -325,7 +356,7 @@ mod tests {
         playback_is_confirmed,
     };
     use crate::audio::AudioState;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn advance_with(
         streak: &mut ErrorStreak,
@@ -349,6 +380,70 @@ mod tests {
             ErrorDecision::Stop { too_many } => too_many,
             other => panic!("ожидался Stop, получено {other:?}"),
         }
+    }
+
+    #[test]
+    fn fatal_error_is_not_replaced_before_two_seconds() {
+        let start = Instant::now();
+        let mut streak = ErrorStreak::default();
+
+        // Ошибка в начале/середине очереди: до 2 секунд переключения нет.
+        assert_eq!(
+            streak.on_fatal_error_after(Some(0), 3, PlayMode::Normal, start),
+            ErrorDecision::Wait
+        );
+        assert_eq!(
+            streak.on_fatal_error_after(
+                Some(0),
+                3,
+                PlayMode::Normal,
+                start + Duration::from_millis(500)
+            ),
+            ErrorDecision::Wait
+        );
+        assert_eq!(
+            streak.on_fatal_error_after(
+                Some(0),
+                3,
+                PlayMode::Normal,
+                start + Duration::from_millis(1999)
+            ),
+            ErrorDecision::Wait
+        );
+        assert_eq!(streak.consecutive(), 0);
+
+        // Ровно через 2 секунды обычное переключение продолжается.
+        assert_eq!(
+            streak.on_fatal_error_after(Some(0), 3, PlayMode::Normal, start + Duration::from_secs(2)),
+            ErrorDecision::Advance(1)
+        );
+        assert_eq!(streak.consecutive(), 1);
+
+        // Последний трек: ошибка тоже не заменяется автором/Stop раньше 2 секунд.
+        let last_start = Instant::now();
+        let mut last = ErrorStreak::default();
+        assert_eq!(
+            last.on_fatal_error_after(Some(2), 3, PlayMode::Normal, last_start),
+            ErrorDecision::Wait
+        );
+        assert_eq!(
+            last.on_fatal_error_after(
+                Some(2),
+                3,
+                PlayMode::Normal,
+                last_start + Duration::from_millis(1500)
+            ),
+            ErrorDecision::Wait
+        );
+        assert_eq!(
+            last.on_fatal_error_after(
+                Some(2),
+                3,
+                PlayMode::Normal,
+                last_start + Duration::from_secs(2)
+            ),
+            ErrorDecision::Stop { too_many: false }
+        );
     }
 
     #[test]
