@@ -1,6 +1,8 @@
+use rodio::source::SeekError;
 use rodio::{Decoder, OutputStream, Sink, Source};
 
 use crate::i18n::tr;
+use crate::m4a::{M4aSource, handles_extension};
 use crate::state::DEFAULT_VOLUME;
 
 use std::collections::VecDeque;
@@ -117,6 +119,63 @@ impl Default for AudioState {
             error: None,
             finished: false,
             error_is_fatal: false,
+        }
+    }
+}
+
+/// Источник PCM для `Sink`: обычный декодер rodio или собственный M4A-поток.
+///
+/// M4A/MP4 идёт мимо `rodio::Decoder`, потому что rodio 0.19 не сообщает
+/// Symphonia длину файла и падает на фрагментированных DASH-файлах.
+enum DecodedSource {
+    Rodio(Decoder<BufReader<File>>),
+    M4a(M4aSource),
+}
+
+impl Iterator for DecodedSource {
+    type Item = i16;
+
+    fn next(&mut self) -> Option<i16> {
+        match self {
+            Self::Rodio(decoder) => decoder.next(),
+            Self::M4a(source) => source.next(),
+        }
+    }
+}
+
+impl Source for DecodedSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        match self {
+            Self::Rodio(decoder) => decoder.current_frame_len(),
+            Self::M4a(source) => source.current_frame_len(),
+        }
+    }
+
+    fn channels(&self) -> u16 {
+        match self {
+            Self::Rodio(decoder) => decoder.channels(),
+            Self::M4a(source) => source.channels(),
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Rodio(decoder) => decoder.sample_rate(),
+            Self::M4a(source) => source.sample_rate(),
+        }
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        match self {
+            Self::Rodio(decoder) => decoder.total_duration(),
+            Self::M4a(source) => source.total_duration(),
+        }
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        match self {
+            Self::Rodio(decoder) => decoder.try_seek(pos),
+            Self::M4a(source) => source.try_seek(pos),
         }
     }
 }
@@ -256,8 +315,21 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared_state: Arc<Mutex<Audi
                     // неподдерживаемый кодек) попадает в state.error, а не в panic.
                     match File::open(&path) {
                         Ok(file) => {
-                            let reader = BufReader::new(file);
-                            match Decoder::new(reader) {
+                            let extension = path
+                                .extension()
+                                .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+                                .unwrap_or_default();
+                            // MP4/M4A Symphonia читает напрямую: rodio 0.19
+                            // теряет длину файла и падает на DASH-фрагментах.
+                            let decoded = if handles_extension(&extension) {
+                                M4aSource::new(file, &extension)
+                                    .map(DecodedSource::M4a)
+                            } else {
+                                Decoder::new(BufReader::new(file))
+                                    .map(DecodedSource::Rodio)
+                                    .map_err(|err| err.to_string())
+                            };
+                            match decoded {
                                 Ok(source) => {
                                     // Приоритет у метаданных: rodio для VBR MP3
                                     // иногда отдаёт ненулевую, но неверную оценку.

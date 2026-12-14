@@ -99,6 +99,18 @@ impl MusicPlayerApp {
                                 self.choose_files();
                             }
 
+                            ui.add_space(4.0 * vscale);
+
+                            if sidebar_button(
+                                ui,
+                                SidebarIcon::Youtube,
+                                tr("YouTube", "YouTube"),
+                                button_width,
+                                scale,
+                            ) {
+                                self.youtube.open();
+                            }
+
                             ui.add_space(14.0 * vscale);
 
                             // Тонкий разделитель между файлами и плейлистами.
@@ -165,6 +177,7 @@ impl MusicPlayerApp {
 enum SidebarIcon {
     Folder,
     Plus,
+    Youtube,
 }
 
 fn sidebar_button(
@@ -287,6 +300,21 @@ fn draw_sidebar_icon(
                 ],
                 egui::Stroke::new(1.4_f32 * (size / 13.0), color),
             );
+        }
+        SidebarIcon::Youtube => {
+            // Скруглённый прямоугольник с треугольником «play» внутри.
+            let body = egui::Rect::from_center_size(center, egui::vec2(size, size * 0.72));
+            painter.rect_filled(body, egui::CornerRadius::same(2), color);
+            let triangle = vec![
+                center + egui::vec2(-size * 0.12, -size * 0.18),
+                center + egui::vec2(-size * 0.12, size * 0.18),
+                center + egui::vec2(size * 0.2, 0.0),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                triangle,
+                SIDEBAR_BG,
+                egui::Stroke::NONE,
+            ));
         }
     }
 }

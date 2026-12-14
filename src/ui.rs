@@ -26,6 +26,7 @@ mod table;
 mod transport;
 mod tray_panel;
 mod widgets;
+mod youtube;
 
 pub(crate) use tray_panel::{TrayPanel, TrayPanelState, hide_tray_panel_window_now};
 
@@ -202,6 +203,8 @@ pub struct MusicPlayerApp {
     tray_enabled: bool,
     /// Открыто ли окно настроек.
     show_settings: bool,
+    /// Окно YouTube: метаданные и скачивание одного аудио (этапы 1–2).
+    youtube: youtube::YoutubeState,
 
     /// Нужно ли показать предупреждение о ЦП перед включением трея.
     pending_tray_warning: bool,
@@ -453,6 +456,11 @@ impl MusicPlayerApp {
                 .map(|s| s.tray_enabled)
                 .unwrap_or(false),
             show_settings: false,
+            youtube: youtube::YoutubeState::new(
+                saved_state
+                    .as_ref()
+                    .and_then(|saved| saved.ytdlp_path.clone()),
+            ),
             pending_tray_warning: false,
             pending_zoom: 0.0,
             last_ui_scale: 1.0,
@@ -768,6 +776,7 @@ impl eframe::App for MusicPlayerApp {
         }
 
         self.render_settings_window(&ctx);
+        self.render_youtube_window(&ctx);
 
         let zoom_delta = ctx.input(|i| i.zoom_delta());
         if zoom_delta != 1.0 {
@@ -804,6 +813,7 @@ impl eframe::App for MusicPlayerApp {
         self.update_scan();
         self.update_restore();
         self.update_covers(&ctx);
+        self.update_youtube(&ctx);
 
         if self.last_periodic_save.elapsed() >= Duration::from_secs(30) {
             self.save_state_if_changed();
@@ -913,6 +923,8 @@ impl eframe::App for MusicPlayerApp {
     /// Штатное завершение (крестик без трея, выход ОС): сохраняем состояние,
     /// не полагаясь только на 30-секундный таймер и `Drop`.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Останавливаем yt-dlp и всё его дерево до завершения приложения.
+        self.youtube.shutdown();
         self.save_state_now();
     }
 }

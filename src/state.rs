@@ -93,6 +93,10 @@ pub struct SavedState {
     /// перетаскивали мышью. `None` — панель ставится по иконке трея.
     #[serde(default)]
     pub tray_panel_pos: Option<[f32; 2]>,
+    /// Абсолютный путь к `yt-dlp.exe`, выбранный пользователем вручную.
+    /// Не пишем поле, пока путь не задан, чтобы не менять старые state.json.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ytdlp_path: Option<PathBuf>,
 }
 
 impl SavedState {
@@ -473,6 +477,7 @@ mod tests {
             language: "ru".to_owned(),
             last_opened_dir: Some(PathBuf::from("C:\\music")),
             tray_panel_pos: Some([100.0, 200.0]),
+            ytdlp_path: Some(PathBuf::from("C:\\tools\\yt-dlp.exe")),
         };
 
         assert!(save_state_to(&path, &state).is_ok());
@@ -488,6 +493,48 @@ mod tests {
         assert_eq!(loaded.language, state.language);
         assert_eq!(loaded.last_opened_dir, state.last_opened_dir);
         assert_eq!(loaded.tray_panel_pos, state.tray_panel_pos);
+        assert_eq!(loaded.ytdlp_path, state.ytdlp_path);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ytdlp_path_is_optional_and_skipped_when_unset() {
+        let dir = test_dir("ytdlp_path");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+
+        let without = SavedState {
+            track_paths: Vec::new(),
+            playlists: vec![Playlist::empty()],
+            active_playlist: 0,
+            tray_enabled: false,
+            volume: 0.7,
+            ui_scale: 1.0,
+            language: "en".to_owned(),
+            last_opened_dir: None,
+            tray_panel_pos: None,
+            ytdlp_path: None,
+        };
+        let path = dir.join("without.json");
+        save_state_to(&path, &without).unwrap();
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(
+            !json.contains("ytdlp_path"),
+            "старый формат не должен получать лишнее поле"
+        );
+        assert!(load_state_from(&path).unwrap().ytdlp_path.is_none());
+
+        let with = SavedState {
+            ytdlp_path: Some(PathBuf::from(r"C:\tools\yt-dlp.exe")),
+            ..without
+        };
+        let path = dir.join("with.json");
+        save_state_to(&path, &with).unwrap();
+        assert_eq!(
+            load_state_from(&path).unwrap().ytdlp_path,
+            with.ytdlp_path
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -506,6 +553,7 @@ mod tests {
             language: "en".to_owned(),
             last_opened_dir: None,
             tray_panel_pos: None,
+            ytdlp_path: None,
         };
 
         let (playlists, active) = state.normalized_playlists();
@@ -531,6 +579,7 @@ mod tests {
             language: "en".to_owned(),
             last_opened_dir: None,
             tray_panel_pos: None,
+            ytdlp_path: None,
         };
 
         assert_eq!(state.normalized_playlists().1, 0);
@@ -550,6 +599,7 @@ mod tests {
             language: "en".to_owned(),
             last_opened_dir: None,
             tray_panel_pos: None,
+            ytdlp_path: None,
         };
 
         let (playlists, active) = state.normalized_playlists();
@@ -576,6 +626,7 @@ mod tests {
             language: "en".to_owned(),
             last_opened_dir: None,
             tray_panel_pos: None,
+            ytdlp_path: None,
         };
 
         let (playlists, _) = state.normalized_playlists();
